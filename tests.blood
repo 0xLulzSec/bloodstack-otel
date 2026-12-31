@@ -1978,7 +1978,7 @@ test "audit: sanitize pem head multibyte does not trap" {
     let e_acute = ""
     let buf = std.bytes.Bytes.new()
     buf.push_byte(195); buf.push_byte(169)
-    e_acute.push(buf.to_str() ?? "")
+    e_acute.push(buf.to_str() ?? "x")
     let text = "-----BEGIN PRIVATE KEY-----${pad}${e_acute}\nLEAKPEM99\n-----END PRIVATE KEY----- done"
     let cleaned = sanitize_text(text)
     assert !cleaned.contains("LEAKPEM99")
@@ -2074,4 +2074,277 @@ test "differential r5 log injection and credential shapes" {
     let u = sanitize_text("password\u{fe66}LEAKR5F token\u{fe55}LEAKR5G")
     assert !u.contains("LEAKR5F")
     assert !u.contains("LEAKR5G")
+}
+
+test "audit OTEL-01 export and attr set byte budgets" {
+    // Attr set bounded by bytes, not only count: 128 allowlisted
+    // attrs with 1 KiB values cannot form a ~160 KiB point.
+    let entries = Vec.new<str>()
+    assert allowlist_add_prefix(mut entries, "k.")
+    let big = ""
+    let bi: u64 = 0
+    loop {
+        if bi >= 1024 { break }
+        big.push("x")
+        bi = bi + 1
+    }
+    let attrs = Vec.new<Attr>()
+    let ai: u64 = 0
+    loop {
+        if ai >= 128 { break }
+        attrs.push(attr_str("k.${ai}", big))
+        ai = ai + 1
+    }
+    let clean = normalize_attrs_for(signal_metric(), attrs, max_attrs_per_set(), entries)
+    assert clean.attrs.len() < 128
+    assert clean.dropped > 0
+    assert attr_set_bytes(clean.attrs) <= max_attr_set_bytes()
+    // Positive edge: a small set is kept whole.
+    let small = Vec.new<Attr>()
+    small.push(attr_str("k.a", "v"))
+    let clean_small = normalize_attrs_for(signal_metric(), small, max_attrs_per_set(), entries)
+    assert clean_small.attrs.len() == 1
+    assert clean_small.dropped == 0
+    // Payload byte ceiling: 200 hand-built records with ~8 KiB
+    // bodies export within the ceiling, still valid-shaped JSON.
+    let body = ""
+    let ci: u64 = 0
+    loop {
+        if ci >= 700 { break }
+        body.push("yyyyyyyyyyyy")
+        ci = ci + 1
+    }
+    let records = Vec.new<LogRecord>()
+    let ri: u64 = 0
+    loop {
+        if ri >= 200 { break }
+        records.push(LogRecord { time_ns: ri, observed_ns: ri, severity_number: 9, body: body.clone(), attrs: no_attrs(), dropped_attrs: 0, trace_id: "".clone(), span_id: "".clone(), sampled: false, allowed_keys: Vec.new<str>() })
+        ri = ri + 1
+    }
+    let payload = otlp_logs_json(Resource.new("svc", ""), Scope { name: "s".clone(), version: "1".clone() }, records)
+    assert payload.len() <= max_export_payload_bytes()
+    assert payload.contains("yyyy")
+    assert payload.ends_with("]}]}]}")
+    // Positive edge: one small record exports normally.
+    let one = Vec.new<LogRecord>()
+    one.push(LogRecord { time_ns: 1, observed_ns: 1, severity_number: 9, body: "hello".clone(), attrs: no_attrs(), dropped_attrs: 0, trace_id: "".clone(), span_id: "".clone(), sampled: false, allowed_keys: Vec.new<str>() })
+    assert otlp_logs_json(Resource.new("svc", ""), Scope { name: "s".clone(), version: "1".clone() }, one).contains("hello")
+}
+
+test "audit OTEL-02 metric identity case canonical" {
+    let lower = Vec.new<Attr>()
+    lower.push(attr_str("http.route", "/x"))
+    let upper = Vec.new<Attr>()
+    upper.push(attr_str("HTTP.ROUTE", "/x"))
+    assert attrs_key(lower) == attrs_key(upper)
+    // Case permutations mint ONE series even when both spellings
+    // are caller-allowlisted.
+    let meter = Meter.new("svc", "")
+    assert meter.allow_attr_key("http.route")
+    assert meter.allow_attr_key("HTTP.ROUTE")
+    assert meter.add("hits", "d", "1", 1.0, lower, 0)
+    assert meter.add("hits", "d", "1", 2.0, upper, 0)
+    assert meter.counters[0].points.len() == 1
+    assert (meter.counter_value("hits", lower) ?? 0.0) == 3.0
+    assert (meter.counter_value("hits", upper) ?? 0.0) == 3.0
+    // Positive edge: a different route is still a different series.
+    let other = Vec.new<Attr>()
+    other.push(attr_str("http.route", "/y"))
+    assert attrs_key(lower) != attrs_key(other)
+    assert meter.add("hits", "d", "1", 4.0, other, 0)
+    assert meter.counters[0].points.len() == 2
+}
+
+test "audit OTEL-03 hand-built struct invariants" {
+    // Quantile with hand-built overflowing counts: None, no trap.
+    let counts = Vec.new<u64>()
+    counts.push(18446744073709551615); counts.push(1)
+    let bounds = Vec.new<f64>()
+    bounds.push(10.0)
+    let forged = HistPoint { attrs: no_attrs(), key: "".clone(), dropped_attrs: 0, count: 18446744073709551615, sum: 1.0, min: 0.0, max: 1.0, bucket_counts: counts.clone(), start_ns: 0, time_ns: 0, exemplar_trace_id: "".clone(), exemplar_span_id: "".clone(), exemplar_value: 0.0, exemplar_time_ns: 0 }
+    assert histogram_quantile(bounds, forged, 0.5) is .None
+    // Export skips a histogram with millions of hand-built bounds
+    // and a point whose bucket_counts do not match bounds+1.
+    let meter = Meter.new("svc", "")
+    assert meter.record_histogram("ok_hist", "d", "ms", default_bounds(), 42.0, no_attrs(), 0)
+    let huge_bounds = Vec.new<f64>()
+    let hi: u64 = 0
+    loop {
+        if hi >= 100000 { break }
+        huge_bounds.push(hi.to_f64())
+        hi = hi + 1
+    }
+    let bad_point = HistPoint { attrs: no_attrs(), key: "".clone(), dropped_attrs: 0, count: 1, sum: 1.0, min: 0.0, max: 1.0, bucket_counts: counts.clone(), start_ns: 0, time_ns: 0, exemplar_trace_id: "".clone(), exemplar_span_id: "".clone(), exemplar_value: 0.0, exemplar_time_ns: 0 }
+    let bad_points = Vec.new<HistPoint>()
+    bad_points.push(bad_point)
+    meter.histograms.push(Histogram { name: "bad_hist".clone(), description: "d".clone(), unit: "ms".clone(), bounds: huge_bounds, points: bad_points })
+    let payload = otlp_metrics_json(meter)
+    assert payload.contains("ok_hist")
+    assert !payload.contains("bad_hist")
+    assert payload.len() <= max_export_payload_bytes()
+    // Recording onto a hand-built short bucket_counts point fails
+    // closed instead of trapping on index.
+    let meter2 = Meter.new("svc", "")
+    assert meter2.record_histogram("h", "d", "ms", default_bounds(), 1.0, no_attrs(), 0)
+    let short = Vec.new<u64>()
+    short.push(0)
+    meter2.histograms[0].points[0].bucket_counts = short
+    assert !meter2.record_histogram("h", "d", "ms", default_bounds(), 1.0, no_attrs(), 0)
+    // Mutated Tracer fields clamp at use: rate limit cannot be
+    // disabled by assigning u64::MAX.
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    tracer.sampler_permille = 18446744073709551615
+    tracer.remote_parent_permille = 18446744073709551615
+    tracer.max_recording_per_second = 18446744073709551615
+    let admitted: u64 = 0
+    let si: u64 = 0
+    loop {
+        if si >= max_recording_per_second_cap() + 5 { break }
+        let span = tracer.start_root("op", kind_server(), 1000000000)
+        if span.recording { admitted = admitted + 1 }
+        si = si + 1
+    }
+    assert admitted == max_recording_per_second_cap()
+    assert tracer.rate_limited == 5
+}
+
+test "audit OTEL-04 propagation and endpoint edges" {
+    // Canonical host/path validation.
+    assert !valid_otlp_base("https://[not-an-ip]/")
+    assert !valid_otlp_base("https://exa_mple.com")
+    assert !valid_otlp_base("https://-bad.example.com")
+    assert !valid_otlp_base("https://bad-.example.com")
+    assert !valid_otlp_base("https://999.1.1.1")
+    assert !valid_otlp_base("https://0x7f.0.0.1")
+    assert !valid_otlp_base("https://127.1")
+    assert !valid_otlp_base("https://example.com/%2e%2e/admin")
+    assert !valid_otlp_base("https://example.com/a/../b")
+    assert !valid_otlp_base("https://example.com/a//b")
+    assert !valid_otlp_base("https://example.com/a%2fb")
+    // Positive edges still accepted.
+    assert valid_otlp_base("https://collector.example.com:4318/otel")
+    assert valid_otlp_base("https://[2001:db8::1]:4318")
+    assert valid_otlp_base("http://localhost:4318")
+    assert otlp_endpoint("https://collector.example.com/otel/", "traces") == "https://collector.example.com/otel/v1/traces"
+    // Public variant refuses private/metadata collectors; the
+    // default guard still allows a deliberate internal collector.
+    assert valid_otlp_base("https://169.254.169.254")
+    assert !valid_otlp_base_public("https://169.254.169.254")
+    assert !valid_otlp_base_public("https://metadata.google.internal")
+    assert !valid_otlp_base_public("https://10.0.0.5:4318")
+    assert !valid_otlp_base_public("https://[::1]:4318")
+    assert otlp_endpoint_public("https://169.254.169.254", "traces") == ""
+    assert otlp_endpoint_public("https://collector.example.com", "traces") == "https://collector.example.com/v1/traces"
+    // Duplicate traceparent flood fails closed; normal extract ok.
+    let flood = Vec.new<Header>()
+    let fi: u64 = 0
+    loop {
+        if fi >= 100 { break }
+        flood.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+        fi = fi + 1
+    }
+    assert extract_context(flood) is .None
+    let normal = Vec.new<Header>()
+    normal.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    normal.push(header("tracestate", "vendor=abc"))
+    let ctx = extract_context(normal) ?? SpanContext.invalid()
+    assert ctx.is_valid()
+    assert ctx.tracestate == "vendor=abc"
+    // Oversized duplicate tracestate is dropped, not joined.
+    let big_state = ""
+    let gi: u64 = 0
+    loop {
+        if gi >= 5000 { break }
+        big_state.push("a")
+        gi = gi + 1
+    }
+    let flooded_state = Vec.new<Header>()
+    flooded_state.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    flooded_state.push(header("tracestate", "k=${big_state}"))
+    let ctx2 = extract_context(flooded_state) ?? SpanContext.invalid()
+    assert ctx2.is_valid()
+    assert ctx2.tracestate == ""
+    // Sanitiser still redacts after the keyword-list hoist, and
+    // ordinary prose passes through.
+    assert !sanitize_text("password=hunter2 token: abc123").contains("hunter2")
+    assert sanitize_text("deploy finished in 42s").contains("deploy finished")
+}
+
+test "audit otel exporter serializes requests without transport" {
+    // Valid exporter: endpoint, headers, and body agree per signal.
+    let exporter = OtlpExporter.new(
+        "https://collector.example.com:4318/otel/", "secret-key")
+        ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+    assert exporter.endpoint("traces")
+        == "https://collector.example.com:4318/otel/v1/traces"
+    assert exporter.endpoint("bogus") == ""
+    let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+    let span = tracer.start_root("op", kind_internal(), 0)
+    assert tracer.finish(span, 1)
+    let empty_req = OtlpRequest {
+        signal: "".clone(), url: "".clone(),
+        headers: Vec.new<Header>(), body: "".clone(),
+    }
+    let traces = exporter.traces_request(mut tracer) ?? empty_req.clone()
+    assert traces.signal == "traces"
+    assert traces.url == "https://collector.example.com:4318/otel/v1/traces"
+    assert traces.body.starts_with("{\"resourceSpans\":[")
+    assert traces.body.contains("\"name\":\"op\"")
+    assert find_header(traces.headers, "content-type") is .Some(_)
+    let auth = find_header(traces.headers, "authorization") ?? ""
+    assert auth == "Bearer secret-key"
+    // Peek semantics: building a request sends and drains nothing;
+    // the caller POSTs, then acks.
+    assert tracer.pending() == 1
+    assert tracer.ack(1) == 1
+    let meter = Meter.new("svc", "1.0")
+    assert meter.record_gauge("temperature", "d", "Cel", 21.5, no_attrs(), 100)
+    let metrics = exporter.metrics_request(meter) ?? empty_req.clone()
+    assert metrics.signal == "metrics"
+    assert metrics.url.ends_with("/v1/metrics")
+    assert metrics.body.starts_with("{\"resourceMetrics\":[")
+    assert metrics.body.contains("\"name\":\"temperature\"")
+    let logger = Logger.new("svc", "1.0", severity_trace())
+    assert logger.info("hello exporter", no_attrs(), 0, SpanContext.invalid())
+    let logs = exporter.logs_request(mut logger) ?? empty_req.clone()
+    assert logs.signal == "logs"
+    assert logs.url.ends_with("/v1/logs")
+    assert logs.body.starts_with("{\"resourceLogs\":[")
+    assert logs.body.contains("hello exporter")
+    assert logger.pending() == 1
+    // Unauthenticated local collector: no Authorization header.
+    let local = OtlpExporter.new("http://localhost:4318", "")
+        ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+    let local_headers = local.headers() ?? Vec.new<Header>()
+    assert local_headers.len() == 1
+    assert find_header(local_headers, "authorization") is .None
+    // Construction fails closed: http to remote, CRLF key, userinfo.
+    assert OtlpExporter.new("http://collector.example.com", "k") is .None
+    assert OtlpExporter.new("https://collector.example.com", "k\r\nX-Evil: 1") is .None
+    assert OtlpExporter.new("https://user:pass@collector.example.com", "k") is .None
+    // Public variant refuses metadata/private collectors the
+    // deliberate-collector variant allows.
+    assert OtlpExporter.new("https://169.254.169.254", "k") is .Some(_)
+    assert OtlpExporter.new_public("https://169.254.169.254", "k") is .None
+    assert OtlpExporter.new_public("https://10.0.0.5:4318", "k") is .None
+    assert OtlpExporter.new_public("https://collector.example.com", "k") is .Some(_)
+    // A hand-built/mutated exporter is re-validated at use: no
+    // request, endpoint, or headers for a smuggled base or key.
+    let mutated = OtlpExporter.new("https://collector.example.com", "k")
+        ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+    mutated.base = "http://collector.example.com".clone()
+    assert mutated.endpoint("traces") == ""
+    assert mutated.headers() is .None
+    assert mutated.traces_request(mut tracer) is .None
+    assert mutated.metrics_request(meter) is .None
+    assert mutated.logs_request(mut logger) is .None
+    let bad_key = OtlpExporter.new("https://collector.example.com", "k")
+        ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+    bad_key.api_key = "k\r\nX-Evil: 1".clone()
+    assert bad_key.headers() is .None
+    assert bad_key.traces_request(mut tracer) is .None
+    let public_mutated = OtlpExporter.new_public("https://collector.example.com", "k")
+        ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: true }
+    public_mutated.base = "https://169.254.169.254".clone()
+    assert public_mutated.traces_request(mut tracer) is .None
 }

@@ -34,10 +34,32 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     for h in inject_context(root.context) {
         std.sys.Stdio.write_out("${h.name}: ${h.value}\n")?
     }
-    std.sys.Stdio.write_out("${otlp_endpoint("http://localhost:4318/", "traces")}\n")?
-    // Two-phase export: peek, POST, then ack. Here we just print.
-    std.sys.Stdio.write_out("${tracer.peek_json()}\n")?
-    let _ = tracer.ack(tracer.pending())
-    std.sys.Stdio.write_out("${otlp_metrics_json(meter)}\n")?
-    std.sys.Stdio.write_out("${logger.export_json()}\n")?
+    // Exporter: serializes one ready-to-send request per signal
+    // (url + headers + OTLP/JSON body). It performs no I/O; the
+    // caller POSTs each request with its own HTTP client, then
+    // acks the peeked batch. Here we just print.
+    let exporter = OtlpExporter.new("http://localhost:4318/", "")
+    if exporter is .None {
+        std.sys.Stdio.eprintln("invalid collector base")
+        return
+    }
+    let exp = exporter ?? OtlpExporter {
+        base: "".clone(), api_key: "".clone(), public_only: false }
+    let traces_req = exp.traces_request(mut tracer)
+    if traces_req is .Some(req) {
+        std.sys.Stdio.write_out("POST ${req.url}\n")?
+        std.sys.Stdio.write_out("${req.body}\n")?
+        let _ = tracer.ack(tracer.pending())
+    }
+    let metrics_req = exp.metrics_request(meter)
+    if metrics_req is .Some(req) {
+        std.sys.Stdio.write_out("POST ${req.url}\n")?
+        std.sys.Stdio.write_out("${req.body}\n")?
+    }
+    let logs_req = exp.logs_request(mut logger)
+    if logs_req is .Some(req) {
+        std.sys.Stdio.write_out("POST ${req.url}\n")?
+        std.sys.Stdio.write_out("${req.body}\n")?
+        let _ = logger.ack(logger.pending())
+    }
 }

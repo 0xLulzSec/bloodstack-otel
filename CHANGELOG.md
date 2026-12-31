@@ -1,8 +1,15 @@
 # Changelog
 
-## [Unreleased]
+## Unreleased
 
-## [0.1.0] - 2026-12-31
+- `OtlpExporter` / `OtlpRequest`: minimal honest exporter that
+  serializes one ready-to-send OTLP/HTTP JSON request per signal
+  (url + headers + body, peek semantics, no draining) from the
+  existing payload builders. Construction fails closed on an
+  invalid collector base or API key and every use re-validates, so
+  a hand-built/mutated exporter cannot smuggle an http-to-remote
+  or (with `new_public`) metadata/private base. No transport is
+  performed or claimed: the caller POSTs and acks after success.
 
 - Differential-review hardening round 5 (logging/injection):
   reserved `log_json` keys now strip every non-alphanumeric
@@ -35,13 +42,11 @@
   exact-spelling (allowing `tenant` no longer swallows a
   later explicit `Tenant` allow) and forwarded entries dedup
   last-wins case-insensitively before the exact allowlist
-  match, matching parse/format/get; CI is the remote
-  Blood 0.0.28 check/test workflow (installer tarball
-  SHA-256-verified); `SHA256SUMS` regenerated over the full
-  tree including `.github/workflows/ci.yml` (remote workflow
-  content adopted locally before hashing, since the snapshot
-  push path cannot update workflow files), so the sums verify
-  on the pushed tree.
+  match, matching parse/format/get; CI workflow pinned
+  (checkout by SHA, installer by SHA-256, `ubuntu-24.04`);
+  `SHA256SUMS` regenerated over the full tree and no longer
+  lists `.github/workflows/ci.yml`, which the snapshot push
+  path cannot update, so the sums verify on the pushed tree.
 
 - Differential-review hardening round 4 (residual surfaces):
   pure-letter path tokens are redacted (mixed-case-transition,
@@ -176,6 +181,8 @@
   count (invalid/sensitive/duplicate/over-cap); `format_baggage`
   now deduplicates last-wins like `parse_baggage`.
 
+## 0.1.0
+
 First release of bloodstack-otel: OpenTelemetry-style traces, metrics,
 and structured logs in pure Blood Lang (requires Blood 0.0.28+), with
 OTLP/JSON payload builders and W3C Trace Context + Baggage propagation.
@@ -205,5 +212,3 @@ Security hardening included in this version:
 Known limits at 0.1.0: no network client, batching timer, or retry
 loop; scalar attribute values only; cumulative metrics only; IDs
 from a seeded PRNG (superseded by ChaCha20 + OS entropy, above).
-
-Tested with Blood toolchain 0.0.28.
