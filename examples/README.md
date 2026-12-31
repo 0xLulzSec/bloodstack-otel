@@ -3,7 +3,7 @@
 Run the package demo from the repository root:
 
 ```bash
-blood run
+cd examples && blood run
 ```
 
 It starts a root server span with a client child span, records a

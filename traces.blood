@@ -22,23 +22,31 @@ pub struct Attr {
     pub b: bool
 }
 
+// Constructors sanitise immediately: a sensitive key (authorization,
+// password, user.email, db.statement, ...) never holds its raw value,
+// and string values have credential patterns redacted. Ingest points
+// and export sanitise again for hand-built Attr literals.
 pub fn attr_str(key: str, value: str) -> Attr {
-    Attr { key: key.clone(), kind: 0, s: value.clone(), i: 0, f: 0.0, b: false }
+    sanitize_attr(Attr { key: key.clone(), kind: 0, s: value.clone(), i: 0, f: 0.0, b: false })
 }
 pub fn attr_int(key: str, value: i64) -> Attr {
-    Attr { key: key.clone(), kind: 1, s: "", i: value, f: 0.0, b: false }
+    sanitize_attr(Attr { key: key.clone(), kind: 1, s: "", i: value, f: 0.0, b: false })
 }
 pub fn attr_float(key: str, value: f64) -> Attr {
-    Attr { key: key.clone(), kind: 2, s: "", i: 0, f: value, b: false }
+    sanitize_attr(Attr { key: key.clone(), kind: 2, s: "", i: 0, f: value, b: false })
 }
 pub fn attr_bool(key: str, value: bool) -> Attr {
-    Attr { key: key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: value }
+    sanitize_attr(Attr { key: key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: value })
 }
 
 // Canonical identity of an attribute set, used to key metric points.
 // Order-insensitive for the caller: attributes are sorted by key here
 // via repeated selection (sets are small).
-pub fn attrs_key(attrs: Vec<Attr>) -> str {
+// Length-prefixed encoding: values containing separators can never
+// forge another set's key (no series merging across tenants), and
+// duplicate keys resolve last-wins before keying.
+pub fn attrs_key(input: Vec<Attr>) -> str {
+    let attrs = dedup_attrs(input)
     let used = Vec.new<bool>()
     for _a in attrs { used.push(false) }
     let out = ""
@@ -54,10 +62,13 @@ pub fn attrs_key(attrs: Vec<Attr>) -> str {
         }
         used[best] = true
         let a = attrs[best]
-        if a.kind == 1 { out.push("${a.key}=i:${a.i};") }
-        else if a.kind == 2 { out.push("${a.key}=f:${a.f};") }
-        else if a.kind == 3 { out.push("${a.key}=b:${a.b};") }
-        else { out.push("${a.key}=s:${a.s};") }
+        let v = if a.kind == 1 { "${a.i}" }
+            else if a.kind == 2 { if a.f == 0.0 { "0" } else { "${a.f}" } }
+            else if a.kind == 3 { "${a.b}" }
+            else { a.s.clone() }
+        let tag = if a.kind == 1 { "i" } else if a.kind == 2 { "f" }
+            else if a.kind == 3 { "b" } else { "s" }
+        out.push("${a.key.len()}:${a.key}=${tag}:${v.len()}:${v};")
         n = n + 1
     }
     out
@@ -117,7 +128,8 @@ pub fn json_f64(x: f64) -> str {
     "${x}"
 }
 
-pub fn attr_json(a: Attr) -> str {
+pub fn attr_json(raw: Attr) -> str {
+    let a = sanitize_attr(raw)
     if a.kind == 1 {
         return "{\"key\":${json_str(a.key)},\"value\":{\"intValue\":\"${a.i}\"}}"
     }
@@ -131,12 +143,15 @@ pub fn attr_json(a: Attr) -> str {
 }
 
 pub fn attrs_json(attrs: Vec<Attr>) -> str {
+    // Export boundary: invalid keys dropped, duplicates last-wins,
+    // sensitive values redacted even for hand-built Attr literals.
+    let clean = normalize_attrs(attrs, max_attrs_per_set()).attrs
     let out = "["
     let i: u64 = 0
     loop {
-        if i >= attrs.len() { break }
+        if i >= clean.len() { break }
         if i > 0 { out.push(",") }
-        out.push(attr_json(attrs[i]))
+        out.push(attr_json(clean[i]))
         i = i + 1
     }
     out.push("]")
@@ -180,6 +195,18 @@ pub struct IdGenerator {
 pub fn IdGenerator.new(seed: u64) -> IdGenerator {
     IdGenerator { state: if seed == 0 { 88172645463325252 } else { seed } }
 }
+
+// Production constructor: rejects the zero seed (which falls back to a
+// fixed, predictable state). The generator is xorshift64*, NOT a
+// CSPRNG: seed it with at least 64 bits of OS entropy per process, or
+// replicas/restarts will mint colliding, predictable trace IDs. A
+// fixed seed (e.g. 42 in examples) is for demos/tests only.
+pub fn IdGenerator.new_checked(seed: u64) -> Option<IdGenerator> {
+    if seed == 0 { return .None }
+    .Some(IdGenerator.new(seed))
+}
+
+pub fn seed_is_weak(seed: u64) -> bool { seed < 4294967296 }
 
 @overflow(wrap)
 priv fn IdGenerator.next_u64(mut g: IdGenerator) -> u64 {
@@ -280,11 +307,13 @@ pub struct SpanEvent {
     pub name: str
     pub time_ns: u64
     pub attrs: Vec<Attr>
+    pub dropped_attrs: u64
 }
 
 pub struct SpanLink {
     pub context: SpanContext
     pub attrs: Vec<Attr>
+    pub dropped_attrs: u64
 }
 
 pub struct Span {
@@ -312,12 +341,19 @@ pub fn max_span_links() -> u64 { 128 }
 
 pub fn Span.set_attr(mut s: Span, attr: Attr) {
     if !s.recording || s.ended { return }
+    if !valid_attr_key(attr.key)
+        || (attr.kind == 2 && (attr.f != attr.f
+            || attr.f > 1.7976931348623157e308
+            || attr.f < 0.0 - 1.7976931348623157e308)) {
+        s.dropped_attrs = s.dropped_attrs + 1
+        return
+    }
     let exists = find_attr(s.attrs, attr.key) is .Some(_)
     if !exists && s.attrs.len() >= max_span_attrs() {
         s.dropped_attrs = s.dropped_attrs + 1
         return
     }
-    s.attrs = upsert_attr(s.attrs, attr)
+    s.attrs = upsert_attr(s.attrs, sanitize_attr(attr))
 }
 pub fn Span.set_str(mut s: Span, key: str, value: str) { s.set_attr(attr_str(key, value)) }
 pub fn Span.set_int(mut s: Span, key: str, value: i64) { s.set_attr(attr_int(key, value)) }
@@ -330,7 +366,11 @@ pub fn Span.add_event(mut s: Span, name: str, time_ns: u64, attrs: Vec<Attr>) {
         s.dropped_events = s.dropped_events + 1
         return
     }
-    s.events.push(SpanEvent { name: name.clone(), time_ns: time_ns, attrs: attrs.clone() })
+    let clean = normalize_attrs(attrs, max_attrs_per_set())
+    s.events.push(SpanEvent {
+        name: truncate_str(sanitize_text(name), 256), time_ns: time_ns,
+        attrs: clean.attrs, dropped_attrs: clean.dropped,
+    })
 }
 
 pub fn Span.add_link(mut s: Span, context: SpanContext, attrs: Vec<Attr>) {
@@ -339,15 +379,21 @@ pub fn Span.add_link(mut s: Span, context: SpanContext, attrs: Vec<Attr>) {
         s.dropped_links = s.dropped_links + 1
         return
     }
-    s.links.push(SpanLink { context: context.clone(), attrs: attrs.clone() })
+    let clean = normalize_attrs(attrs, max_attrs_per_set())
+    s.links.push(SpanLink {
+        context: context.clone(), attrs: clean.attrs,
+        dropped_attrs: clean.dropped,
+    })
 }
 
 pub fn Span.set_status(mut s: Span, code: u64, message: str) {
-    if s.ended { return }
+    if s.ended || !s.recording || code > status_error() { return }
     // OK is final per the OTel API spec: later attempts cannot unset it.
     if s.status_code == status_ok() && code != status_ok() { return }
     s.status_code = code
-    s.status_message = if code == status_error() { message.clone() } else { "" }
+    s.status_message = if code == status_error() {
+        truncate_str(sanitize_text(message), max_attr_value_len())
+    } else { "" }
 }
 
 // Records an exception event and marks the span as error.
@@ -375,6 +421,7 @@ pub fn Span.duration_ns(s: Span) -> u64 {
 
 pub struct Resource {
     pub attrs: Vec<Attr>
+    pub dropped_attrs: u64
 }
 
 pub fn Resource.new(service_name: str, service_version: str) -> Resource {
@@ -385,11 +432,20 @@ pub fn Resource.new(service_name: str, service_version: str) -> Resource {
     }
     attrs.push(attr_str("telemetry.sdk.name", "bloodstack-otel"))
     attrs.push(attr_str("telemetry.sdk.language", "blood"))
-    Resource { attrs: attrs }
+    Resource { attrs: attrs, dropped_attrs: 0 }
 }
 
 pub fn Resource.with_attr(mut r: Resource, attr: Attr) {
-    r.attrs = upsert_attr(r.attrs, attr)
+    if !valid_attr_key(attr.key) {
+        r.dropped_attrs = r.dropped_attrs + 1
+        return
+    }
+    let exists = find_attr(r.attrs, attr.key) is .Some(_)
+    if !exists && r.attrs.len() >= max_attrs_per_set() {
+        r.dropped_attrs = r.dropped_attrs + 1
+        return
+    }
+    r.attrs = upsert_attr(r.attrs, sanitize_attr(attr))
 }
 
 pub struct Scope {
@@ -402,38 +458,98 @@ pub struct Tracer {
     pub scope: Scope
     pub ids: IdGenerator
     pub sampler_permille: u64
+    // Ceiling applied to a REMOTE parent's sampled flag: an attacker
+    // sending traceparent "...-01" cannot force 100% recording past
+    // this ratio. Defaults to sampler_permille; raise to 1000 only
+    // for trusted upstreams.
+    pub remote_parent_permille: u64
+    // Recording-span rate limit per wall-clock second (by start_ns).
+    pub max_recording_per_second: u64
+    pub window_start_ns: u64
+    pub window_count: u64
     pub finished: Vec<Span>
     pub dropped: u64
+    pub overflow_dropped: u64
+    pub rate_limited: u64
 }
 
+pub fn max_finished_spans() -> u64 { 4096 }
+pub fn default_max_recording_per_second() -> u64 { 10000 }
+
+fn clamp_permille(n: u64) -> u64 { if n > 1000 { 1000 } else { n } }
+
 // sampler_permille: 0..=1000 root-span sampling ratio (1000 = always).
-// Children follow the parent's sampled flag (parent-based sampling).
+// Local children follow the parent's sampled flag; remote parents are
+// additionally capped by remote_parent_permille (default: the same
+// ratio), and recording is rate-limited per second. Seed MUST come
+// from OS entropy in production (see IdGenerator.new_checked).
 pub fn Tracer.new(service_name: str, service_version: str, seed: u64, sampler_permille: u64) -> Tracer {
+    let ratio = clamp_permille(sampler_permille)
     Tracer {
         resource: Resource.new(service_name, service_version),
         scope: Scope { name: "bloodstack-otel", version: "0.1.0" },
         ids: IdGenerator.new(seed),
-        sampler_permille: if sampler_permille > 1000 { 1000 } else { sampler_permille },
+        sampler_permille: ratio,
+        remote_parent_permille: ratio,
+        max_recording_per_second: default_max_recording_per_second(),
+        window_start_ns: 18446744073709551615,
+        window_count: 0,
         finished: Vec.new<Span>(),
         dropped: 0,
+        overflow_dropped: 0,
+        rate_limited: 0,
     }
 }
 
+// Production constructor: None for a zero (predictable) seed.
+pub fn Tracer.new_checked(service_name: str, service_version: str, seed: u64, sampler_permille: u64) -> Option<Tracer> {
+    if seed == 0 { return .None }
+    .Some(Tracer.new(service_name, service_version, seed, sampler_permille))
+}
+
+pub fn Tracer.with_remote_parent_permille(mut t: Tracer, permille: u64) {
+    t.remote_parent_permille = clamp_permille(permille)
+}
+
+pub fn Tracer.with_rate_limit(mut t: Tracer, max_per_second: u64) {
+    t.max_recording_per_second = max_per_second
+}
+
 fn trace_permille(trace_id: str) -> u64 {
-    // First 32 bits of the trace ID scaled to 0..999, deterministic.
+    // Full 64 bits of the trace ID, multiply-shift scaled to 0..999
+    // (no modulo bias, decision not tied to a 32-bit prefix).
     let v: u64 = 0
     let i: u64 = 0
     loop {
-        if i >= 8 || i >= trace_id.len() { break }
+        if i >= 16 || i >= trace_id.len() { break }
         v = (v << 4) | hex_val(trace_id.byte(i))
         i = i + 1
     }
-    (v % 1000)
+    ((v >> 11) * 1000) >> 53
+}
+
+// Admits a recording span under the per-second rate limit. Excess
+// spans become non-recording (and unsampled downstream).
+priv fn Tracer.admit(mut t: Tracer, start_ns: u64) -> bool {
+    if t.max_recording_per_second == 0 {
+        t.rate_limited = t.rate_limited + 1
+        return false
+    }
+    if start_ns < t.window_start_ns || start_ns - t.window_start_ns >= 1000000000 {
+        t.window_start_ns = start_ns
+        t.window_count = 0
+    }
+    if t.window_count >= t.max_recording_per_second {
+        t.rate_limited = t.rate_limited + 1
+        return false
+    }
+    t.window_count = t.window_count + 1
+    true
 }
 
 pub fn Tracer.start_root(mut t: Tracer, name: str, kind: u64, start_ns: u64) -> Span {
     let trace_id = t.ids.next_trace_id()
-    let sampled = trace_permille(trace_id) < t.sampler_permille
+    let sampled = trace_permille(trace_id) < t.sampler_permille && t.admit(start_ns)
     let ctx = SpanContext {
         trace_id: trace_id, span_id: t.ids.next_span_id(),
         sampled: sampled, tracestate: "", remote: false,
@@ -443,16 +559,22 @@ pub fn Tracer.start_root(mut t: Tracer, name: str, kind: u64, start_ns: u64) -> 
 
 pub fn Tracer.start_child(mut t: Tracer, parent: SpanContext, name: str, kind: u64, start_ns: u64) -> Span {
     if !parent.is_valid() { return t.start_root(name, kind, start_ns) }
+    let wanted = if !parent.sampled { false }
+        else if parent.remote {
+            trace_permille(parent.trace_id) < t.remote_parent_permille
+        } else { true }
+    let sampled = wanted && t.admit(start_ns)
     let ctx = SpanContext {
         trace_id: parent.trace_id.clone(), span_id: t.ids.next_span_id(),
-        sampled: parent.sampled, tracestate: parent.tracestate.clone(), remote: false,
+        sampled: sampled, tracestate: parent.tracestate.clone(), remote: false,
     }
-    make_span(name, ctx, parent.span_id.clone(), kind, start_ns, parent.sampled)
+    make_span(name, ctx, parent.span_id.clone(), kind, start_ns, sampled)
 }
 
 fn make_span(name: str, ctx: SpanContext, parent_span_id: str, kind: u64, start_ns: u64, recording: bool) -> Span {
     Span {
-        name: name.clone(), context: ctx.clone(), parent_span_id: parent_span_id.clone(),
+        name: truncate_str(sanitize_text(name), 256),
+        context: ctx.clone(), parent_span_id: parent_span_id.clone(),
         kind: if kind >= 1 && kind <= 5 { kind } else { kind_internal() },
         start_ns: start_ns, end_ns: 0, ended: false, recording: recording,
         status_code: status_unset(), status_message: "",
@@ -461,14 +583,19 @@ fn make_span(name: str, ctx: SpanContext, parent_span_id: str, kind: u64, start_
     }
 }
 
-// Ends (if needed) and queues a recording span for export. Non-sampled
-// spans are counted as dropped and never exported. Returns true when
-// the span was queued.
+// Ends (if needed) and queues a recording span for export, bounded by
+// max_finished_spans: a stalled exporter drops (counted in
+// overflow_dropped) instead of growing memory without limit.
+// Non-sampled spans are counted in dropped and never exported.
 pub fn Tracer.finish(mut t: Tracer, span: Span, end_ns: u64) -> bool {
     let s = span.clone()
     if !s.ended { let _ = s.end(end_ns) }
     if !s.recording || !s.context.sampled {
         t.dropped = t.dropped + 1
+        return false
+    }
+    if t.finished.len() >= max_finished_spans() {
+        t.overflow_dropped = t.overflow_dropped + 1
         return false
     }
     t.finished.push(s)
@@ -482,4 +609,35 @@ pub fn Tracer.drain(mut t: Tracer) -> Vec<Span> {
     let out = t.finished.clone()
     t.finished = Vec.new<Span>()
     out
+}
+
+// Two-phase export support: peek a batch without draining, POST it,
+// then ack exactly that many spans. A failed POST loses nothing.
+pub fn Tracer.peek(mut t: Tracer) -> Vec<Span> { t.finished.clone() }
+
+pub fn Tracer.ack(mut t: Tracer, count: u64) -> u64 {
+    let n = if count > t.finished.len() { t.finished.len() } else { count }
+    let rest = Vec.new<Span>()
+    let i: u64 = 0
+    loop {
+        if i >= t.finished.len() { break }
+        if i >= n { rest.push(t.finished[i].clone()) }
+        i = i + 1
+    }
+    t.finished = rest
+    n
+}
+
+// Put a drained batch back after a failed POST (cap still applies).
+pub fn Tracer.requeue(mut t: Tracer, spans: Vec<Span>) -> u64 {
+    let accepted: u64 = 0
+    for s in spans {
+        if t.finished.len() >= max_finished_spans() {
+            t.overflow_dropped = t.overflow_dropped + 1
+        } else {
+            t.finished.push(s.clone())
+            accepted = accepted + 1
+        }
+    }
+    accepted
 }

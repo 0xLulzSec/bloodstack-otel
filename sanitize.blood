@@ -1,0 +1,352 @@
+namespace bloodstack_otel
+
+// Sanitisation layer applied at every ingest point (span/log/metric/
+// resource attributes, error messages, log bodies) and again at export
+// as defence in depth. Telemetry must never carry credentials or PII
+// to a collector: sensitive keys are redacted wholesale, and free text
+// is scanned for credential patterns (Bearer/Basic, key=value secrets,
+// JWTs, URL userinfo, e-mail addresses). This is a denylist, not a
+// proof: callers should still prefer low-cardinality, non-sensitive
+// attributes (route templates, not raw URLs).
+
+pub fn redacted_value() -> str { "[REDACTED]" }
+pub fn max_attr_value_len() -> u64 { 1024 }
+pub fn max_attr_key_len() -> u64 { 256 }
+pub fn max_text_len() -> u64 { 8192 }
+pub fn max_attrs_per_set() -> u64 { 128 }
+
+fn lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn contains_sub(hay: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i + needle.len() > hay.len() { break }
+        let j: u64 = 0
+        let ok = true
+        loop {
+            if j >= needle.len() { break }
+            if hay.byte(i + j) != needle.byte(j) { ok = false; break }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn is_alnum_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+// A key is sensitive when any dot/underscore/dash-separated segment is
+// a credential/PII word, or the whole key names a known secret-bearing
+// semantic convention. Segment matching avoids false hits like
+// "author" (contains "auth" but is not a credential).
+pub fn is_sensitive_key(key: str) -> bool {
+    let k = lower_ascii(key)
+    if k == "db.statement" || k == "db.query.text" { return true }
+    if contains_sub(k, "api_key") || contains_sub(k, "api-key")
+        || contains_sub(k, "private_key") || contains_sub(k, "private-key")
+        || contains_sub(k, "access_token") || contains_sub(k, "refresh_token") {
+        return true
+    }
+    let seg = ""
+    let i: u64 = 0
+    loop {
+        let at_end = i >= k.len()
+        let b: u8 = if at_end { 46 } else { k.byte(i) }
+        if at_end || !is_alnum_byte(b) {
+            if seg == "authorization" || seg == "auth" || seg == "cookie"
+                || seg == "password" || seg == "passwd" || seg == "pwd"
+                || seg == "secret" || seg == "token" || seg == "apikey"
+                || seg == "credential" || seg == "credentials"
+                || seg == "session" || seg == "email" || seg == "phone"
+                || seg == "ssn" || seg == "bearer" {
+                return true
+            }
+            seg = ""
+            if at_end { break }
+        } else {
+            seg.push("${k[i..i + 1]}")
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn valid_attr_key(key: str) -> bool {
+    if key.is_empty() || key.len() > max_attr_key_len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        let b = key.byte(i)
+        let ok = is_alnum_byte(b) || b == 46 || b == 95 || b == 45 || b == 47
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Byte-cap a string without splitting a UTF-8 sequence; marks the cut.
+pub fn truncate_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = max_len
+    loop {
+        if cut == 0 { break }
+        let b = s.byte(cut)
+        if b >= 128 && b <= 191 { cut = cut - 1 } else { break }
+    }
+    "${s[0..cut]}...[truncated]"
+}
+
+fn is_value_delim(b: u8) -> bool {
+    b <= 32 || b == 34 || b == 39 || b == 44 || b == 59 || b == 38
+        || b == 41 || b == 93 || b == 125 || b == 60 || b == 62
+}
+
+fn match_at(hay: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    let j: u64 = 0
+    loop {
+        if j >= needle.len() { break }
+        if hay.byte(at + j) != needle.byte(j) { return false }
+        j = j + 1
+    }
+    true
+}
+
+// Scan a credential value starting at `start` in the lowercased copy;
+// returns the index just past the value. Quoted values end at the
+// quote; cookie/authorization values run to end of line.
+fn scan_secret_value(lower: str, start: u64, to_eol: bool) -> u64 {
+    let i = start
+    loop {
+        if i >= lower.len() || lower.byte(i) != 32 { break }
+        i = i + 1
+    }
+    // "Authorization: Bearer <token>" — skip the scheme word.
+    if match_at(lower, i, "bearer ") || match_at(lower, i, "basic ") {
+        loop {
+            if i >= lower.len() || lower.byte(i) == 32 { break }
+            i = i + 1
+        }
+        loop {
+            if i >= lower.len() || lower.byte(i) != 32 { break }
+            i = i + 1
+        }
+    }
+    if i < lower.len() && (lower.byte(i) == 34 || lower.byte(i) == 39) {
+        let q = lower.byte(i)
+        i = i + 1
+        loop {
+            if i >= lower.len() || lower.byte(i) == q || lower.byte(i) == 10 { break }
+            i = i + 1
+        }
+        return i
+    }
+    loop {
+        if i >= lower.len() { break }
+        let b = lower.byte(i)
+        if to_eol {
+            if b == 10 || b == 13 { break }
+        } else if is_value_delim(b) { break }
+        i = i + 1
+    }
+    i
+}
+
+fn secret_keyword_len(lower: str, at: u64) -> u64 {
+    // Longest first so "authorization" wins over "auth".
+    let words = Vec.new<str>()
+    words.push("authorization"); words.push("access_token")
+    words.push("refresh_token"); words.push("private_key")
+    words.push("api_key"); words.push("api-key"); words.push("apikey")
+    words.push("password"); words.push("passwd"); words.push("credential")
+    words.push("cookie"); words.push("secret"); words.push("token")
+    words.push("session"); words.push("bearer"); words.push("basic")
+    words.push("auth"); words.push("pwd")
+    for w in words {
+        if match_at(lower, at, w) {
+            let after = at + w.len()
+            if after >= lower.len() || !is_alnum_byte(lower.byte(after)) {
+                return w.len()
+            }
+        }
+    }
+    0
+}
+
+// Redact credential/PII patterns from free text (log bodies, error
+// messages, attribute string values). Input is capped first so a huge
+// body cannot make the scan unbounded.
+pub fn sanitize_text(s: str) -> str {
+    let input = truncate_str(s, max_text_len())
+    let lower = lower_ascii(input)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= input.len() { break }
+        let prev_ok = i == 0 || !(is_alnum_byte(lower.byte(i - 1)) || lower.byte(i - 1) == 95)
+        // URL userinfo: scheme://user:pass@host
+        if match_at(lower, i, "://") {
+            let j = i + 3
+            let at: u64 = input.len()
+            let has_colon = false
+            loop {
+                if j >= input.len() { break }
+                let b = input.byte(j)
+                if b == 64 { at = j; break }
+                if b == 47 || b == 63 || b == 35 || b <= 32 { break }
+                if b == 58 { has_colon = true }
+                j = j + 1
+            }
+            if at < input.len() && has_colon {
+                buf.push_str("://[REDACTED]@")
+                i = at + 1
+                continue
+            }
+        }
+        // JWT: eyJ........
+        if prev_ok && match_at(lower, i, "eyj") {
+            let j = i
+            let dots: u64 = 0
+            loop {
+                if j >= input.len() { break }
+                let b = input.byte(j)
+                if is_alnum_byte(b) || b == 95 || b == 45 { j = j + 1 }
+                else if b == 46 { dots = dots + 1; j = j + 1 }
+                else { break }
+            }
+            if dots >= 1 && j - i > 10 {
+                buf.push_str("[REDACTED]")
+                i = j
+                continue
+            }
+        }
+        // E-mail address as a standalone token.
+        if prev_ok && is_alnum_byte(input.byte(i)) {
+            let j = i
+            let at: u64 = input.len()
+            let dot_after = false
+            loop {
+                if j >= input.len() { break }
+                let b = input.byte(j)
+                if is_alnum_byte(b) || b == 46 || b == 95 || b == 45 || b == 43 || b == 37 {
+                    if b == 46 && at < input.len() { dot_after = true }
+                    j = j + 1
+                } else if b == 64 && at >= input.len() {
+                    at = j
+                    j = j + 1
+                } else { break }
+            }
+            if at < input.len() && at > i && dot_after && j - at > 3 {
+                buf.push_str("[REDACTED]")
+                i = j
+                continue
+            }
+        }
+        // Credential keywords: "Bearer <t>", "password=<v>", "token: <v>".
+        if prev_ok {
+            let kw = secret_keyword_len(lower, i)
+            if kw > 0 {
+                let word = lower[i..i + kw]
+                let after = i + kw
+                if word == "bearer" || word == "basic" {
+                    let vstart = after
+                    loop {
+                        if vstart >= input.len() || input.byte(vstart) != 32 { break }
+                        vstart = vstart + 1
+                    }
+                    if vstart > after && vstart < input.len() && !is_value_delim(input.byte(vstart)) {
+                        buf.push_str(input[i..vstart])
+                        buf.push_str("[REDACTED]")
+                        i = scan_secret_value(lower, vstart, false)
+                        continue
+                    }
+                } else {
+                    let j = after
+                    loop {
+                        if j >= input.len() || input.byte(j) != 32 { break }
+                        j = j + 1
+                    }
+                    if j < input.len() && (input.byte(j) == 61 || input.byte(j) == 58) {
+                        let to_eol = word == "cookie" || word == "authorization"
+                        buf.push_str(input[i..j + 1])
+                        buf.push_str("[REDACTED]")
+                        i = scan_secret_value(lower, j + 1, to_eol)
+                        continue
+                    }
+                }
+            }
+        }
+        buf.push_byte(input.byte(i))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn sanitize_attr(a: Attr) -> Attr {
+    if is_sensitive_key(a.key) {
+        return Attr { key: a.key.clone(), kind: 0, s: redacted_value(), i: 0, f: 0.0, b: false }
+    }
+    if a.kind == 0 {
+        return Attr {
+            key: a.key.clone(), kind: 0,
+            s: truncate_str(sanitize_text(a.s), max_attr_value_len()),
+            i: 0, f: 0.0, b: false,
+        }
+    }
+    a.clone()
+}
+
+pub struct NormalizedAttrs {
+    pub attrs: Vec<Attr>
+    pub dropped: u64
+}
+
+// Ingest normalisation for an attribute set: invalid keys and
+// non-finite doubles dropped, values sanitised, duplicates resolved
+// last-wins, count capped. `dropped` counts every attribute lost.
+pub fn normalize_attrs(attrs: Vec<Attr>, cap: u64) -> NormalizedAttrs {
+    let out = Vec.new<Attr>()
+    let dropped: u64 = 0
+    for a in attrs {
+        if !valid_attr_key(a.key) { dropped = dropped + 1; continue }
+        if a.kind == 2 && (a.f != a.f || a.f > 1.7976931348623157e308
+            || a.f < 0.0 - 1.7976931348623157e308) {
+            dropped = dropped + 1
+            continue
+        }
+        let clean = sanitize_attr(a)
+        let exists = find_attr(out, clean.key) is .Some(_)
+        if !exists && out.len() >= cap {
+            dropped = dropped + 1
+            continue
+        }
+        // upsert_attr is defined in traces.blood (same namespace).
+        let next = upsert_attr(out, clean)
+        out = next
+    }
+    NormalizedAttrs { attrs: out, dropped: dropped }
+}
+
+// Last-wins dedup without sanitising (identity encoding for attrs_key).
+pub fn dedup_attrs(attrs: Vec<Attr>) -> Vec<Attr> {
+    let out = Vec.new<Attr>()
+    for a in attrs {
+        let next = upsert_attr(out, a)
+        out = next
+    }
+    out
+}

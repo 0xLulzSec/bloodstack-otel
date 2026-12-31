@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_otel; not part of the library.
+Package {
+    name: "bloodstack_otel_example"
+    version: "0.1.0"
+    entry: "bloodstack_otel.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_otel", source: .Path { path: ".." }, caps: [] }
+    ]
+}

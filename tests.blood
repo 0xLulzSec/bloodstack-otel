@@ -127,6 +127,9 @@ test "extract and inject all" {
     let p = extract_all(headers)
     assert p.has_span
     assert (baggage_get(p.baggage, "tenant") ?? "") == "acme"
+    // secure default: extracted baggage is not forwarded until allowlisted
+    assert inject_all(p).len() == 1
+    assert propagated_allow_baggage(mut p, "tenant")
     let out = inject_all(p)
     assert out.len() == 2
     let empty = extract_all(Vec.new<Header>())
@@ -254,7 +257,7 @@ test "histogram buckets sum mean quantile" {
     assert meter.record_histogram("duration", "d", "ms", bounds, 30.0, no_attrs(), 2)
     assert meter.record_histogram("duration", "d", "ms", bounds, 500.0, no_attrs(), 3)
     let p = meter.histogram_point("duration", no_attrs()) ?? HistPoint {
-        attrs: no_attrs(), count: 0, sum: 0.0, min: 0.0, max: 0.0,
+        attrs: no_attrs(), key: "", dropped_attrs: 0, count: 0, sum: 0.0, min: 0.0, max: 0.0,
         bucket_counts: Vec.new<u64>(), start_ns: 0, time_ns: 0,
         exemplar_trace_id: "", exemplar_span_id: "", exemplar_value: 0.0, exemplar_time_ns: 0,
     }
@@ -403,4 +406,373 @@ test "resource attributes" {
     assert (find_attr(r.attrs, "deployment.environment") ?? attr_str("", "")).s == "prod"
     let bare = Resource.new("api", "")
     assert find_attr(bare.attrs, "service.version") is .None
+}
+
+// ---------- negative / security tests (findings 1-8) ----------
+
+test "redaction sensitive attrs error and logs" {
+    let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+    let span = tracer.start_root("op", kind_server(), 0)
+    span.set_str("authorization", "Bearer supersecret1")
+    span.set_str("user.email", "alice@example.com")
+    span.set_str("url.full", "https://api.example.com/x?token=supersecret2&ok=1")
+    span.set_str("db.statement", "SELECT * FROM users WHERE pw='supersecret3'")
+    span.set_str("http.route", "/checkout")
+    span.record_error("login failed password=supersecret4 for bob@example.com", 10)
+    assert tracer.finish(span, 20)
+    let json = tracer.export_json()
+    assert !json.contains("supersecret1")
+    assert !json.contains("supersecret2")
+    assert !json.contains("supersecret3")
+    assert !json.contains("supersecret4")
+    assert !json.contains("alice@example.com")
+    assert !json.contains("bob@example.com")
+    assert json.contains("[REDACTED]")
+    assert json.contains("/checkout")
+    // log body + attrs, both export shapes
+    let logger = Logger.new("svc", "", severity_trace())
+    let attrs = Vec.new<Attr>()
+    attrs.push(attr_str("api_key", "supersecret5"))
+    attrs.push(attr_str("http.route", "/pay"))
+    assert logger.info("charged token=supersecret6 Bearer supersecret7", attrs, 100, SpanContext.invalid())
+    let records = logger.peek()
+    let line = log_json(records[0])
+    assert !line.contains("supersecret5")
+    assert !line.contains("supersecret6")
+    assert !line.contains("supersecret7")
+    assert line.contains("/pay")
+    let payload = logger.export_json()
+    assert !payload.contains("supersecret5")
+    assert !payload.contains("supersecret6")
+    // resource attrs redacted too
+    let r = Resource.new("api", "1.0")
+    r.with_attr(attr_str("cookie", "session=supersecret8"))
+    assert (find_attr(r.attrs, "cookie") ?? attr_str("", "")).s == "[REDACTED]"
+    // hand-built Attr literal cannot bypass export redaction
+    let raw = Vec.new<Attr>()
+    raw.push(Attr { key: "password", kind: 0, s: "supersecret9", i: 0, f: 0.0, b: false })
+    assert !attrs_json(raw).contains("supersecret9")
+    // JWT, Basic auth, URL userinfo in free text
+    let cleaned = sanitize_text("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart Basic dXNlcjpwYXNz https://user:supersecret10@host.example/x")
+    assert !cleaned.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !cleaned.contains("dXNlcjpwYXNz")
+    assert !cleaned.contains("supersecret10")
+}
+
+test "baggage allowlist and injection guards" {
+    // sensitive keys dropped on parse, never injected
+    let entries = parse_baggage("session=supersecret,tenant=acme,token=abc")
+    assert entries.len() == 1
+    assert baggage_get(entries, "session") is .None
+    // CRLF / comma / semicolon keys rejected everywhere
+    assert parse_baggage("a\r\nX-Evil=1,ok=2").len() == 1
+    let base = parse_baggage("tenant=acme")
+    assert baggage_set(base, "a\r\nX-Evil: 1", "x").len() == 1
+    assert baggage_set(base, "session", "x").len() == 1
+    // evil properties dropped, good ones kept
+    let props = parse_baggage("tenant=acme;ttl=60;bad key=1;x=evil\r\nInjected")
+    assert props[0].properties == "ttl=60"
+    // hand-built invalid entry skipped by format
+    let raw = Vec.new<BaggageEntry>()
+    raw.push(BaggageEntry { key: "a\r\nX-Evil: 1", value: "v", properties: "x;evil\r\n" })
+    raw.push(BaggageEntry { key: "tenant", value: "acme", properties: "" })
+    let formatted = format_baggage(raw)
+    assert formatted == "tenant=acme"
+    // total header cap
+    let many = Vec.new<BaggageEntry>()
+    let long_value = ""
+    let li: u64 = 0
+    loop {
+        if li >= 500 { break }
+        long_value.push("0123456789")
+        li = li + 1
+    }
+    let mi: u64 = 0
+    loop {
+        if mi >= 64 { break }
+        many.push(BaggageEntry { key: "k${mi}", value: long_value.clone(), properties: "" })
+        mi = mi + 1
+    }
+    assert format_baggage(many).len() <= max_baggage_bytes()
+    // inbound baggage not forwarded without allowlist; session never
+    let headers = Vec.new<Header>()
+    headers.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    headers.push(header("baggage", "session=supersecret,userId=alice,tenant=acme"))
+    let p = extract_all(headers)
+    assert inject_all(p).len() == 1
+    assert !propagated_allow_baggage(mut p, "session")
+    assert propagated_allow_baggage(mut p, "tenant")
+    let out = inject_all(p)
+    assert out.len() == 2
+    assert out[1].value == "tenant=acme"
+    assert !out[1].value.contains("alice")
+    // no valid span: baggage does not ride along
+    let orphan_headers = Vec.new<Header>()
+    orphan_headers.push(header("baggage", "tenant=acme"))
+    let orphan = extract_all(orphan_headers)
+    assert propagated_allow_baggage(mut orphan, "tenant")
+    assert inject_all(orphan).is_empty()
+    assert inject_baggage(orphan).len() == 1
+}
+
+test "finished buffer and cardinality caps" {
+    let tracer = Tracer.new("svc", "", 987654321, 1000)
+    let i: u64 = 0
+    loop {
+        if i >= max_finished_spans() + 1 { break }
+        let span = tracer.start_root("op", kind_internal(), i * 1000000)
+        let _ = tracer.finish(span, i * 1000000 + 1)
+        i = i + 1
+    }
+    assert tracer.pending() == max_finished_spans()
+    assert tracer.overflow_dropped == 1
+    // metric cardinality: limit 3 = 2 real points + overflow
+    let meter = Meter.new("svc", "")
+    meter.with_limits(3, 100)
+    let ids = Vec.new<str>()
+    ids.push("alice"); ids.push("bob"); ids.push("carol"); ids.push("dave")
+    for id in ids {
+        let a = Vec.new<Attr>()
+        a.push(attr_str("user.id", id))
+        assert meter.add("requests", "d", "{request}", 1.0, a, 0)
+    }
+    assert meter.counters[0].points.len() == 3
+    let overflow = Vec.new<Attr>()
+    overflow.push(attr_bool("otel.metric.overflow", true))
+    assert (meter.counter_value("requests", overflow) ?? 0.0) == 2.0
+    assert meter.overflow_recordings == 2
+    assert otlp_metrics_json(meter).contains("otel.metric.overflow")
+    // instrument cap
+    let small = Meter.new("svc", "")
+    small.with_limits(10, 1)
+    assert small.add("one", "d", "1", 1.0, no_attrs(), 0)
+    assert !small.add("two", "d", "1", 1.0, no_attrs(), 0)
+    assert small.dropped_instruments == 1
+    // event attribute cap with honest dropped count
+    let t2 = Tracer.new("svc", "", 555555555, 1000)
+    let span = t2.start_root("op", kind_internal(), 0)
+    let many = Vec.new<Attr>()
+    let j: u64 = 0
+    loop {
+        if j >= 200 { break }
+        many.push(attr_int("k${j}", j.to_i64()))
+        j = j + 1
+    }
+    span.add_event("big", 1, many)
+    assert span.events[0].attrs.len() == 128
+    assert span.events[0].dropped_attrs == 72
+    assert t2.finish(span, 2)
+    assert t2.export_json().contains("\"droppedAttributesCount\":72")
+}
+
+test "remote sampling cap rate limit and seed" {
+    // attacker-forced sampled flag cannot beat sampler_permille=0
+    let tracer = Tracer.new("svc", "", 123456789, 0)
+    let remote = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? SpanContext.invalid()
+    let child = tracer.start_child(remote, "handle", kind_server(), 0)
+    assert !child.recording
+    assert !child.context.sampled
+    // explicitly trusting the upstream re-enables parent-based
+    tracer.with_remote_parent_permille(1000)
+    let trusted = tracer.start_child(remote, "handle", kind_server(), 0)
+    assert trusted.recording
+    // rate limit: 2 recording spans per second, then non-recording
+    let limited = Tracer.new("svc", "", 123456789, 1000)
+    limited.with_rate_limit(2)
+    assert limited.start_root("a", kind_internal(), 1000000000).recording
+    assert limited.start_root("b", kind_internal(), 1000000001).recording
+    assert !limited.start_root("c", kind_internal(), 1000000002).recording
+    assert limited.rate_limited == 1
+    assert limited.start_root("d", kind_internal(), 2000000001).recording
+    // weak/zero seeds refused by checked constructors
+    assert Tracer.new_checked("svc", "", 0, 1000) is .None
+    assert IdGenerator.new_checked(0) is .None
+    assert seed_is_weak(42)
+    assert !seed_is_weak(12345678901234567890)
+    // sampling distribution is roughly the configured ratio
+    let dist = Tracer.new("svc", "", 88172645463325252, 500)
+    let sampled: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        if dist.start_root("op", kind_internal(), i * 1000000).context.sampled {
+            sampled = sampled + 1
+        }
+        i = i + 1
+    }
+    assert sampled >= 800 && sampled <= 1200
+}
+
+test "attrs key collision and duplicates" {
+    let a = Vec.new<Attr>()
+    a.push(attr_str("a", "1;b=s:2"))
+    let b = Vec.new<Attr>()
+    b.push(attr_str("a", "1")); b.push(attr_str("b", "2"))
+    assert attrs_key(a) != attrs_key(b)
+    let meter = Meter.new("svc", "")
+    assert meter.add("c", "d", "1", 1.0, a, 0)
+    assert meter.add("c", "d", "1", 10.0, b, 0)
+    assert (meter.counter_value("c", a) ?? 0.0) == 1.0
+    assert (meter.counter_value("c", b) ?? 0.0) == 10.0
+    // duplicate keys last-wins, order-insensitive after dedup
+    let dup1 = Vec.new<Attr>()
+    dup1.push(attr_str("x", "old")); dup1.push(attr_str("x", "new"))
+    let dup2 = Vec.new<Attr>()
+    dup2.push(attr_str("x", "new")); dup2.push(attr_str("x", "old"))
+    // last occurrence differs, so these are different sets...
+    assert attrs_key(dup1) != attrs_key(dup2)
+    let single = Vec.new<Attr>()
+    single.push(attr_str("x", "new"))
+    assert attrs_key(dup1) == attrs_key(single)
+    assert meter.add("d", "d", "1", 1.0, dup1, 0)
+    assert meter.add("d", "d", "1", 1.0, single, 0)
+    assert (meter.counter_value("d", single) ?? 0.0) == 2.0
+}
+
+test "transport guards and two phase export" {
+    assert otlp_endpoint("http://collector.example.com:4318", "traces") == ""
+    assert otlp_endpoint("https://collector.example.com:4318", "traces") == "https://collector.example.com:4318/v1/traces"
+    assert otlp_endpoint("http://127.0.0.1:4318", "logs") == "http://127.0.0.1:4318/v1/logs"
+    assert otlp_endpoint("https://user:pass@collector.example.com", "traces") == ""
+    assert otlp_endpoint("https://collector.example.com?token=x", "traces") == ""
+    assert otlp_endpoint("https://collector.example.com#frag", "traces") == ""
+    assert otlp_endpoint("ftp://collector.example.com", "traces") == ""
+    assert otlp_endpoint("https://collector.example.com:99999", "traces") == ""
+    // CRLF / space in API key fails closed
+    assert otlp_headers("key\r\nX-Evil: 1").is_empty()
+    assert otlp_headers("key with space").is_empty()
+    assert otlp_headers_for("http://collector.example.com", "key") is .None
+    assert otlp_headers_for("https://collector.example.com", "key\r\n") is .None
+    assert otlp_headers_for("https://collector.example.com", "key") is .Some(_)
+    // peek -> failed POST -> nothing lost; ack removes exactly batch
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    let s1 = tracer.start_root("one", kind_internal(), 0)
+    assert tracer.finish(s1, 1)
+    let payload = tracer.peek_json()
+    assert payload.contains("\"name\":\"one\"")
+    assert tracer.pending() == 1
+    let s2 = tracer.start_root("two", kind_internal(), 2000000000)
+    assert tracer.finish(s2, 2000000001)
+    assert tracer.ack(1) == 1
+    assert tracer.pending() == 1
+    // drain + requeue after a failed POST
+    let batch = tracer.drain()
+    assert tracer.pending() == 0
+    assert tracer.requeue(batch) == 1
+    assert tracer.pending() == 1
+    let logger = Logger.new("svc", "", severity_trace())
+    assert logger.info("hello", no_attrs(), 0, SpanContext.invalid())
+    assert logger.peek_json().contains("hello")
+    assert logger.pending() == 1
+    assert logger.ack(1) == 1
+    assert logger.pending() == 0
+    // stale metric points prune away
+    let meter = Meter.new("svc", "")
+    assert meter.record_gauge("temperature", "d", "Cel", 21.5, no_attrs(), 100)
+    assert meter.prune_stale(100 + 1000000000, 500000000) == 1
+    assert meter.gauge_value("temperature", no_attrs()) is .None
+    assert !otlp_metrics_json(meter).contains("temperature")
+}
+
+test "propagation duplicates and tracestate grammar" {
+    let conflict = Vec.new<Header>()
+    conflict.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    conflict.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4737-00f067aa0ba902b7-01"))
+    assert extract_context(conflict) is .None
+    let identical = Vec.new<Header>()
+    identical.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    identical.push(header("TraceParent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    assert extract_context(identical) is .Some(_)
+    // multiple baggage headers combine
+    let bags = Vec.new<Header>()
+    bags.push(header("baggage", "tenant=acme"))
+    bags.push(header("baggage", "region=eu"))
+    let p = extract_all(bags)
+    assert p.baggage.len() == 2
+    // tracestate grammar
+    assert !valid_tracestate("a=1,a=2")
+    assert !valid_tracestate("_x=1")
+    assert !valid_tracestate("-x=1")
+    assert !valid_tracestate("a@b@c=1")
+    assert !valid_tracestate("tenant@1sys=1")
+    assert !valid_tracestate("tenant@=1")
+    assert !valid_tracestate("@sys=1")
+    assert valid_tracestate("fw529a3039@dt=0101")
+    assert valid_tracestate("a/b=1")
+}
+
+test "value validation and self metrics" {
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    let span = tracer.start_root("op", kind_internal(), 0)
+    span.set_status(99, "nope")
+    assert span.status_code == status_unset()
+    let quiet = Tracer.new("svc", "", 123456789, 0)
+    let unrecorded = quiet.start_root("op", kind_internal(), 0)
+    unrecorded.set_status(status_error(), "nope")
+    assert unrecorded.status_code == status_unset()
+    // severity range
+    let logger = Logger.new("svc", "", severity_trace())
+    assert !logger.log(0, "x", no_attrs(), 0, SpanContext.invalid())
+    assert !logger.log(99, "x", no_attrs(), 0, SpanContext.invalid())
+    assert logger.invalid_dropped == 2
+    // reserved log keys cannot forge fields
+    let forged = Vec.new<Attr>()
+    forged.push(attr_str("body", "forged-body"))
+    forged.push(attr_str("severity", "FATAL"))
+    assert logger.info("real-body", forged, 0, SpanContext.invalid())
+    let line = log_json(logger.peek()[0])
+    assert line.contains("\"body\":\"real-body\"")
+    assert !line.contains("forged-body")
+    assert line.contains("\"severity\":\"INFO\"")
+    // histogram validation
+    let nan_bounds = Vec.new<f64>()
+    nan_bounds.push(0.0 / 0.0)
+    assert !valid_bounds(nan_bounds)
+    let meter = Meter.new("svc", "")
+    assert !meter.record_histogram("duration", "d", "ms", default_bounds(), 0.0 - 5.0, no_attrs(), 0)
+    assert !meter.record_histogram("duration", "d", "ms", nan_bounds, 5.0, no_attrs(), 0)
+    assert !meter.add("9bad-name!", "d", "1", 1.0, no_attrs(), 0)
+    assert !meter.add("ok.name", "d", "ms\r\nX-Evil: 1", 1.0, no_attrs(), 0)
+    // counter sum overflow rejected, value unchanged
+    assert meter.add("big", "d", "1", 1.7e308, no_attrs(), 0)
+    assert !meter.add("big", "d", "1", 1.7e308, no_attrs(), 1)
+    assert (meter.counter_value("big", no_attrs()) ?? 0.0) == 1.7e308
+    // quantile guards
+    assert meter.record_histogram("duration", "d", "ms", default_bounds(), 30.0, no_attrs(), 0)
+    let point = meter.histogram_point("duration", no_attrs()) ?? HistPoint {
+        attrs: no_attrs(), key: "", dropped_attrs: 0, count: 0, sum: 0.0,
+        min: 0.0, max: 0.0, bucket_counts: Vec.new<u64>(),
+        start_ns: 0, time_ns: 0, exemplar_trace_id: "", exemplar_span_id: "",
+        exemplar_value: 0.0, exemplar_time_ns: 0,
+    }
+    assert histogram_quantile(default_bounds(), point, 2.0) is .None
+    assert histogram_quantile(default_bounds(), point, 0.0 - 1.0) is .None
+    let short_bounds = Vec.new<f64>()
+    short_bounds.push(10.0)
+    assert histogram_quantile(short_bounds, point, 0.5) is .None
+    // self-observability payload carries the loss counters
+    let self_json = sdk_self_metrics_json(tracer, logger, meter, 1000)
+    assert self_json.contains("otel.sdk.span.dropped")
+    assert self_json.contains("otel.sdk.log.invalid_dropped")
+    assert self_json.contains("otel.sdk.metric.dropped_recordings")
+}
+
+test "fatal evicts info from full log buffer" {
+    let logger = Logger.new("svc", "", severity_trace())
+    let i: u64 = 0
+    loop {
+        if i >= max_log_records() { break }
+        assert logger.info("filler", no_attrs(), i, SpanContext.invalid())
+        i = i + 1
+    }
+    assert logger.pending() == max_log_records()
+    assert !logger.info("one too many", no_attrs(), 999999, SpanContext.invalid())
+    assert logger.fatal("the important one", no_attrs(), 1000000, SpanContext.invalid())
+    assert logger.pending() == max_log_records()
+    assert logger.dropped == 2
+    let found = false
+    for r in logger.peek() {
+        if r.severity_number == severity_fatal() { found = true }
+    }
+    assert found
 }

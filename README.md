@@ -12,6 +12,12 @@ caller seeds from real entropy, and the caller POSTs the JSON payloads
 built here to its collector. Every behaviour is therefore deterministic
 and testable without clock, random, or network capabilities.
 
+**Seed warning:** the ID generator is xorshift64*, not a CSPRNG. Seed
+each process with at least 64 bits of OS entropy
+(`Tracer.new_checked` refuses a zero seed); a fixed seed such as `42`
+in examples/tests is for demos only — replicas sharing a seed mint
+colliding, predictable trace IDs.
+
 ## Install
 
 ```bash
@@ -42,10 +48,17 @@ let payload = tracer.export_json()   // OTLP/JSON for /v1/traces, drains the bat
   `status_unset/ok/error` (OK is final, per the OTel API spec).
 - Attribute/event/link limits (128 each) with dropped counters that are
   exported as `droppedAttributesCount` etc.
-- Parent-based sampling: children follow the parent's sampled flag;
-  root sampling is a deterministic ratio (`sampler_permille`, 0–1000)
-  over the trace ID. Non-sampled spans are non-recording and are never
-  exported.
+- Parent-based sampling: local children follow the parent's sampled
+  flag; root sampling is a deterministic ratio (`sampler_permille`,
+  0–1000) over the full trace ID. A **remote** parent's sampled flag
+  is additionally capped by `remote_parent_permille` (default: the
+  same ratio), so an attacker sending `traceparent: …-01` cannot
+  force 100% recording; raise it with `with_remote_parent_permille`
+  only for trusted upstreams. Recording is rate-limited per second
+  (default 10000, `with_rate_limit`). Non-sampled spans are
+  non-recording and are never exported, and the finished-span buffer
+  is capped (4096, overflow counted) so a stalled exporter cannot
+  grow memory without limit.
 - Ending a span is idempotent and clamps end ≥ start.
 
 ## Metrics
@@ -68,9 +81,17 @@ let payload = bloodstack_otel.otlp_metrics_json(meter)   // /v1/metrics
 - Monotonic counters (`add`, negative deltas rejected), up-down
   counters (`add_updown`), gauges (`record_gauge`), and explicit-bucket
   histograms (`record_histogram`, OTel default bounds available).
-- Points are keyed by attribute set (order-insensitive); cumulative
-  temporality. Histograms track count/sum/min/max and bucket counts,
-  with `mean()` and an interpolated `histogram_quantile`.
+- Points are keyed by attribute set (order-insensitive, duplicates
+  last-wins, length-prefixed identity so values cannot forge another
+  set's key); cumulative temporality. Cardinality is capped per
+  instrument (default 2000 points, `Meter.with_limits`): excess
+  recordings aggregate into an `otel.metric.overflow=true` point
+  instead of exploding backend series. Instrument count is capped
+  too, names/units are validated, negative histogram values and
+  sums that would overflow to Infinity are rejected, and
+  `prune_stale(now_ns, ttl_ns)` drops dead series. Histograms track
+  count/sum/min/max and bucket counts, with `mean()` and an
+  interpolated `histogram_quantile` (None outside q∈[0,1]).
 - Sampled span contexts passed to `add_ctx` / `record_histogram_ctx`
   become exemplars in the export.
 
@@ -85,9 +106,13 @@ let payload = logger.export_json()        // OTLP/JSON for /v1/logs, drains
 let line = bloodstack_otel.log_json(record)  // one-line JSON for stdout pipelines
 ```
 
-OTel severity numbers (`severity_trace` 1 … `severity_fatal` 21),
-minimum-severity filtering, a bounded buffer with dropped/filtered
-counters, and automatic trace/span correlation from the span context.
+OTel severity numbers (`severity_trace` 1 … `severity_fatal` 21,
+valid range 1–24), minimum-severity filtering, a bounded buffer
+where a severe record evicts the least severe buffered one instead
+of losing to it, dropped/filtered/invalid counters, and automatic
+trace/span correlation from the span context. Reserved attribute
+keys (`body`, `severity`, `trace_id`, …) cannot forge `log_json`
+fields.
 
 ## Context propagation
 
@@ -103,21 +128,58 @@ let span = tracer.start_child(propagated.span, "handle", bloodstack_otel.kind_se
 
 `traceparent` parsing is strict (lowercase hex, version ≠ `ff`,
 non-zero IDs, version `00` has exactly four fields; future versions may
-carry extra fields). `tracestate` is validated and dropped if malformed.
-Baggage values are percent-encoded/decoded, malformed members skipped,
-with `baggage_get/set/remove` helpers.
+carry extra fields). Conflicting duplicate `traceparent` headers
+reject the context; multiple `baggage` headers combine. `tracestate`
+is grammar-validated (including duplicate-key rejection) and dropped
+if malformed. Baggage keys must be RFC 7230 tokens (no CRLF/comma
+header injection), sensitive keys (`session`, `token`, `cookie`, …)
+are dropped on parse and can never be set or forwarded, properties
+are re-validated, and the header is capped at 64 entries / 8192
+bytes. **Extracted baggage is not forwarded by default**: allowlist
+each key explicitly —
+
+```blood
+let propagated = bloodstack_otel.extract_all(inbound_headers)
+let _ = bloodstack_otel.propagated_allow_baggage(mut propagated, "tenant")
+let outbound = bloodstack_otel.inject_all(propagated)  // baggage rides only with a valid span
+```
 
 ## Exporting to a collector
 
 ```blood
-let url = bloodstack_otel.otlp_endpoint("http://localhost:4318", "traces")
-let headers = bloodstack_otel.otlp_headers(api_key)  // "" = no auth header
+let url = bloodstack_otel.otlp_endpoint("https://collector.example.com:4318", "traces")
+let headers = bloodstack_otel.otlp_headers_for("https://collector.example.com:4318", api_key)
 // POST payload to url with those headers using your HTTP client
 ```
+
+`otlp_endpoint` returns `""` for an invalid base: `https` anywhere,
+`http` only to loopback (`localhost`/`127.0.0.1`/`[::1]`), and no
+userinfo/query/fragment. An API key containing whitespace or CRLF
+fails closed (no headers). Prefer two-phase export —
+`tracer.peek_json()` → POST → `tracer.ack(count)` (same for the
+logger; `requeue` puts a drained batch back) — because
+`export_json()` drains before the POST, so a failed POST loses that
+batch. `sdk_self_metrics_json(tracer, logger, meter, now_ns)` exports
+the dropped/overflow/rate-limited counters so data loss is itself
+observable.
 
 Payloads use the OTLP protobuf-JSON mapping: `resourceSpans` /
 `resourceMetrics` / `resourceLogs`, 64-bit integers as strings, typed
 attribute values (`stringValue`/`intValue`/`doubleValue`/`boolValue`).
+
+## Security defaults
+
+Every ingest point (span/log/metric/resource attributes, error
+messages, log bodies) and the export boundary sanitise: sensitive
+keys (`authorization`, `cookie`, `password`, `token`, `api_key`,
+`user.email`, `db.statement`, …) are redacted wholesale, and free
+text is scanned for Bearer/Basic credentials, `key=value` secrets,
+JWTs, URL userinfo and e-mail addresses. Attribute keys/values and
+text are length-capped with honest dropped counts. This is a
+denylist, not a proof — still prefer route templates over raw URLs
+and keep PII out of attributes. `Tracer`/`Meter`/`Logger` are not
+internally synchronised: use one owner per instance or an external
+lock.
 
 ## Scope and limits
 
@@ -125,14 +187,15 @@ This is the signal model + payload layer, not an SDK with background
 exporters: there is no network client, batching timer, or retry loop —
 the caller owns transport and scheduling. Attribute values are scalar
 (string/int/double/bool); array-valued attributes are not supported yet.
-Metrics are cumulative only (no delta temporality or views).
+Metrics are cumulative only (no delta temporality or views). IDs come
+from a seeded PRNG (see seed warning above), not a CSPRNG.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 24 tests
-blood run     # demo: headers + traces/metrics/logs payloads
+blood test --release    # 33 tests
+cd examples && blood run     # demo: headers + traces/metrics/logs payloads
 ```
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.

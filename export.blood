@@ -5,8 +5,14 @@ namespace bloodstack_otel
 // string to <collector>/v1/traces|metrics|logs with Content-Type
 // application/json. 64-bit integers are strings, per protobuf JSON.
 
+fn honest_dropped(attrs: Vec<Attr>, recorded: u64) -> u64 {
+    let kept = normalize_attrs(attrs, max_attrs_per_set()).attrs.len()
+    let excess = if attrs.len() > kept { attrs.len() - kept } else { 0 }
+    recorded + excess
+}
+
 fn resource_json(r: Resource) -> str {
-    "{\"attributes\":${attrs_json(r.attrs)},\"droppedAttributesCount\":0}"
+    "{\"attributes\":${attrs_json(r.attrs)},\"droppedAttributesCount\":${honest_dropped(r.attrs, r.dropped_attrs)}}"
 }
 
 fn scope_json(s: Scope) -> str {
@@ -15,13 +21,14 @@ fn scope_json(s: Scope) -> str {
 
 fn span_json(s: Span) -> str {
     let out = "{\"traceId\":${json_str(s.context.trace_id)},\"spanId\":${json_str(s.context.span_id)}"
-    if !s.parent_span_id.is_empty() {
+    if valid_span_id(s.parent_span_id) {
         out.push(",\"parentSpanId\":${json_str(s.parent_span_id)}")
     }
-    if !s.context.tracestate.is_empty() {
+    if !s.context.tracestate.is_empty() && valid_tracestate(s.context.tracestate) {
         out.push(",\"traceState\":${json_str(s.context.tracestate)}")
     }
-    out.push(",\"name\":${json_str(s.name)},\"kind\":${s.kind}")
+    let kind = if s.kind >= 1 && s.kind <= 5 { s.kind } else { kind_internal() }
+    out.push(",\"name\":${json_str(truncate_str(sanitize_text(s.name), 256))},\"kind\":${kind}")
     out.push(",\"startTimeUnixNano\":\"${s.start_ns}\",\"endTimeUnixNano\":\"${s.end_ns}\"")
     out.push(",\"attributes\":${attrs_json(s.attrs)},\"droppedAttributesCount\":${s.dropped_attrs}")
     out.push(",\"events\":[")
@@ -30,7 +37,7 @@ fn span_json(s: Span) -> str {
         if i >= s.events.len() { break }
         if i > 0 { out.push(",") }
         let e = s.events[i]
-        out.push("{\"timeUnixNano\":\"${e.time_ns}\",\"name\":${json_str(e.name)},\"attributes\":${attrs_json(e.attrs)},\"droppedAttributesCount\":0}")
+        out.push("{\"timeUnixNano\":\"${e.time_ns}\",\"name\":${json_str(truncate_str(sanitize_text(e.name), 256))},\"attributes\":${attrs_json(e.attrs)},\"droppedAttributesCount\":${honest_dropped(e.attrs, e.dropped_attrs)}}")
         i = i + 1
     }
     out.push("],\"droppedEventsCount\":${s.dropped_events},\"links\":[")
@@ -40,16 +47,17 @@ fn span_json(s: Span) -> str {
         if j > 0 { out.push(",") }
         let l = s.links[j]
         out.push("{\"traceId\":${json_str(l.context.trace_id)},\"spanId\":${json_str(l.context.span_id)}")
-        if !l.context.tracestate.is_empty() {
+        if !l.context.tracestate.is_empty() && valid_tracestate(l.context.tracestate) {
             out.push(",\"traceState\":${json_str(l.context.tracestate)}")
         }
-        out.push(",\"attributes\":${attrs_json(l.attrs)},\"droppedAttributesCount\":0}")
+        out.push(",\"attributes\":${attrs_json(l.attrs)},\"droppedAttributesCount\":${honest_dropped(l.attrs, l.dropped_attrs)}}")
         j = j + 1
     }
     out.push("],\"droppedLinksCount\":${s.dropped_links}")
-    out.push(",\"status\":{\"code\":${s.status_code}")
-    if !s.status_message.is_empty() {
-        out.push(",\"message\":${json_str(s.status_message)}")
+    let code = if s.status_code > status_error() { status_error() } else { s.status_code }
+    out.push(",\"status\":{\"code\":${code}")
+    if code == status_error() && !s.status_message.is_empty() {
+        out.push(",\"message\":${json_str(truncate_str(sanitize_text(s.status_message), max_attr_value_len()))}")
     }
     out.push("}}")
     out
@@ -68,9 +76,15 @@ pub fn otlp_traces_json(resource: Resource, scope: Scope, spans: Vec<Span>) -> s
     out
 }
 
-// Convenience: drain a tracer straight into a payload.
+// Convenience: drain a tracer straight into a payload. Prefer the
+// two-phase peek_json -> POST -> ack(count) flow: export_json drains
+// before the POST, so a failed POST loses the batch.
 pub fn Tracer.export_json(mut t: Tracer) -> str {
     otlp_traces_json(t.resource, t.scope, t.drain())
+}
+
+pub fn Tracer.peek_json(mut t: Tracer) -> str {
+    otlp_traces_json(t.resource, t.scope, t.peek())
 }
 
 fn exemplar_json(trace_id: str, span_id: str, value: f64, time_ns: u64) -> str {
@@ -127,12 +141,15 @@ fn u64_str_list_json(xs: Vec<u64>) -> str {
 pub fn otlp_metrics_json(m: Meter) -> str {
     let metrics = Vec.new<str>()
     for c in m.counters {
-        metrics.push("{\"name\":${json_str(c.name)},\"description\":${json_str(c.description)},\"unit\":${json_str(c.unit)},\"sum\":{\"dataPoints\":${points_json(c.points)},\"aggregationTemporality\":2,\"isMonotonic\":${c.monotonic}}}")
+        if c.points.is_empty() || !valid_metric_name(c.name) { continue }
+        metrics.push("{\"name\":${json_str(c.name)},\"description\":${json_str(truncate_str(sanitize_text(c.description), 1024))},\"unit\":${json_str(c.unit)},\"sum\":{\"dataPoints\":${points_json(c.points)},\"aggregationTemporality\":2,\"isMonotonic\":${c.monotonic}}}")
     }
     for g in m.gauges {
-        metrics.push("{\"name\":${json_str(g.name)},\"description\":${json_str(g.description)},\"unit\":${json_str(g.unit)},\"gauge\":{\"dataPoints\":${points_json(g.points)}}}")
+        if g.points.is_empty() || !valid_metric_name(g.name) { continue }
+        metrics.push("{\"name\":${json_str(g.name)},\"description\":${json_str(truncate_str(sanitize_text(g.description), 1024))},\"unit\":${json_str(g.unit)},\"gauge\":{\"dataPoints\":${points_json(g.points)}}}")
     }
     for h in m.histograms {
+        if h.points.is_empty() || !valid_metric_name(h.name) { continue }
         let pts = "["
         let i: u64 = 0
         loop {
@@ -145,7 +162,7 @@ pub fn otlp_metrics_json(m: Meter) -> str {
             i = i + 1
         }
         pts.push("]")
-        metrics.push("{\"name\":${json_str(h.name)},\"description\":${json_str(h.description)},\"unit\":${json_str(h.unit)},\"histogram\":{\"dataPoints\":${pts},\"aggregationTemporality\":2}}")
+        metrics.push("{\"name\":${json_str(h.name)},\"description\":${json_str(truncate_str(sanitize_text(h.description), 1024))},\"unit\":${json_str(h.unit)},\"histogram\":{\"dataPoints\":${pts},\"aggregationTemporality\":2}}")
     }
     let joined = std.text.join(metrics, ",")
     "{\"resourceMetrics\":[{\"resource\":${resource_json(m.resource)},\"scopeMetrics\":[{\"scope\":${scope_json(m.scope)},\"metrics\":[${joined}]}]}]}"
@@ -158,10 +175,12 @@ pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>)
         if i >= records.len() { break }
         if i > 0 { out.push(",") }
         let r = records[i]
+        let sev = if r.severity_number < 1 { 1 }
+            else if r.severity_number > 24 { 24 } else { r.severity_number }
         out.push("{\"timeUnixNano\":\"${r.time_ns}\",\"observedTimeUnixNano\":\"${r.observed_ns}\"")
-        out.push(",\"severityNumber\":${r.severity_number},\"severityText\":${json_str(severity_name(r.severity_number))}")
-        out.push(",\"body\":{\"stringValue\":${json_str(r.body)}},\"attributes\":${attrs_json(r.attrs)},\"droppedAttributesCount\":0")
-        if !r.trace_id.is_empty() {
+        out.push(",\"severityNumber\":${sev},\"severityText\":${json_str(severity_name(sev))}")
+        out.push(",\"body\":{\"stringValue\":${json_str(sanitize_text(r.body))}},\"attributes\":${attrs_json(r.attrs)},\"droppedAttributesCount\":${honest_dropped(r.attrs, r.dropped_attrs)}")
+        if valid_trace_id(r.trace_id) && valid_span_id(r.span_id) {
             let flags: u64 = if r.sampled { 1 } else { 0 }
             out.push(",\"traceId\":${json_str(r.trace_id)},\"spanId\":${json_str(r.span_id)},\"flags\":${flags}")
         }
@@ -172,16 +191,114 @@ pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>)
     out
 }
 
+// Drains before the POST; prefer peek_json -> POST -> ack(count).
 pub fn Logger.export_json(mut l: Logger) -> str {
     otlp_logs_json(l.resource, l.scope, l.drain())
 }
 
+pub fn Logger.peek_json(mut l: Logger) -> str {
+    otlp_logs_json(l.resource, l.scope, l.peek())
+}
+
+// Self-observability: dropped/overflow/rate-limited counts for all
+// three signals as an OTLP metrics payload, so data loss is itself
+// observable at the collector.
+pub fn sdk_self_metrics_json(t: Tracer, l: Logger, m: Meter, now_ns: u64) -> str {
+    let self_meter = Meter.new("bloodstack-otel", "0.1.0")
+    let none = Vec.new<Attr>()
+    let _ = self_meter.record_gauge("otel.sdk.span.dropped", "non-sampled spans dropped", "{span}", t.dropped.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.span.overflow_dropped", "spans dropped, finished buffer full", "{span}", t.overflow_dropped.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.span.rate_limited", "spans not recorded, rate limit", "{span}", t.rate_limited.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.log.dropped", "log records dropped, buffer full", "{record}", l.dropped.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.log.filtered", "log records filtered by severity", "{record}", l.filtered.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.log.invalid_dropped", "log records dropped, invalid severity", "{record}", l.invalid_dropped.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.metric.overflow_recordings", "recordings routed to overflow point", "{recording}", m.overflow_recordings.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.metric.dropped_instruments", "instruments refused, cap reached", "{instrument}", m.dropped_instruments.to_f64(), none, now_ns)
+    let _ = self_meter.record_gauge("otel.sdk.metric.dropped_recordings", "recordings rejected as invalid", "{recording}", m.dropped_recordings.to_f64(), none, now_ns)
+    otlp_metrics_json(self_meter)
+}
+
 // ---------- collector addressing ----------
 
+// Collector base URL guard. https anywhere; http only to loopback
+// (localhost / 127.0.0.1 / [::1]) so payloads and API keys never go
+// plaintext to a remote collector. Userinfo, query, fragment,
+// whitespace/control, and backslashes are refused.
+pub fn valid_otlp_base(base: str) -> bool {
+    let b = base.trim()
+    if b.is_empty() || b.len() > 2048 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= b.len() { break }
+        let c = b.byte(i)
+        if c <= 32 || c >= 127 || c == 92 || c == 63 || c == 35 { return false }
+        i = i + 1
+    }
+    let rest = ""
+    let secure = false
+    if b.starts_with("https://") { rest = b[8..b.len()].clone(); secure = true }
+    else if b.starts_with("http://") { rest = b[7..b.len()].clone() }
+    else { return false }
+    if rest.is_empty() { return false }
+    // authority = up to first '/'
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    let authority = rest[0..slash]
+    if authority.is_empty() { return false }
+    // no userinfo
+    if (try authority.find("@")).ok() is .Some(_) { return false }
+    // host[:port]; bracketed IPv6 keeps its colons inside []
+    let host = authority.clone()
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok() ?? authority.len()
+        if close >= authority.len() { return false }
+        host = authority[0..close + 1].clone()
+        let tail = authority[close + 1..authority.len()]
+        if !tail.is_empty() {
+            if !tail.starts_with(":") || !valid_port(tail[1..tail.len()]) {
+                return false
+            }
+        }
+    } else {
+        let colon = (try authority.find(":")).ok() ?? authority.len()
+        if colon < authority.len() {
+            host = authority[0..colon].clone()
+            if !valid_port(authority[colon + 1..authority.len()]) { return false }
+        }
+        if host.is_empty() { return false }
+        let j: u64 = 0
+        loop {
+            if j >= host.len() { break }
+            let c = host.byte(j)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+                || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95
+            if !ok { return false }
+            j = j + 1
+        }
+    }
+    if secure { return true }
+    let h = ascii_lower(host)
+    h == "localhost" || h == "127.0.0.1" || h == "[::1]"
+}
+
+fn valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= port.len() { break }
+        let c = port.byte(i)
+        if c < 48 || c > 57 { return false }
+        v = v * 10 + (c - 48).to_u64()
+        i = i + 1
+    }
+    v >= 1 && v <= 65535
+}
+
 // signal: "traces" | "metrics" | "logs". Trailing slashes on the base
-// are trimmed; an unknown signal returns "".
+// are trimmed; an unknown signal or invalid base returns "".
 pub fn otlp_endpoint(base: str, signal: str) -> str {
     if signal != "traces" && signal != "metrics" && signal != "logs" { return "" }
+    if !valid_otlp_base(base) { return "" }
     let b = base.trim()
     loop {
         if b.len() <= 1 || !b.ends_with("/") { break }
@@ -190,13 +307,41 @@ pub fn otlp_endpoint(base: str, signal: str) -> str {
     "${b}/v1/${signal}"
 }
 
-// Headers for an OTLP/HTTP JSON POST. A non-empty api_key is sent as a
-// Bearer token; pass "" for an unauthenticated local collector.
+fn valid_api_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 4096 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        let c = key.byte(i)
+        // printable, no space: blocks CRLF header injection
+        if c <= 32 || c >= 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Headers for an OTLP/HTTP JSON POST. A non-empty api_key is sent as
+// a Bearer token; pass "" for an unauthenticated local collector. An
+// invalid key (whitespace/control/CRLF) fails closed: empty result,
+// no headers at all, so the caller cannot POST by accident.
 pub fn otlp_headers(api_key: str) -> Vec<Header> {
     let out = Vec.new<Header>()
-    out.push(header("Content-Type", "application/json"))
-    if !api_key.is_empty() {
-        out.push(header("Authorization", "Bearer ${api_key}"))
+    if api_key.is_empty() {
+        out.push(header("Content-Type", "application/json"))
+        return out
     }
+    if !valid_api_key(api_key) { return out }
+    out.push(header("Content-Type", "application/json"))
+    out.push(header("Authorization", "Bearer ${api_key}"))
     out
+}
+
+// Endpoint-aware headers: None when the base is invalid (including
+// http to a non-loopback collector, with or without a key) or the
+// key is invalid.
+pub fn otlp_headers_for(base: str, api_key: str) -> Option<Vec<Header>> {
+    if !valid_otlp_base(base) { return .None }
+    let headers = otlp_headers(api_key)
+    if headers.is_empty() { return .None }
+    .Some(headers)
 }
