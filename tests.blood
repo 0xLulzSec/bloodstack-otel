@@ -1231,16 +1231,16 @@ test "differential id export finish and entropy guards" {
         Scope { name: "password=LEAKSCOPE3".clone(), version: "1".clone() },
         Vec.new<Span>())
     assert !scope_payload.contains("LEAKSCOPE3")
-    // log_json reserved keys are case-insensitive; severity is clamped
+    // log_json reserved keys are case-insensitive; an out-of-range
+    // severity renders nothing instead of clamping to FATAL (r4)
     let logger = Logger.new("svc", "", severity_trace())
     let forged_attrs = Vec.new<Attr>()
     forged_attrs.push(attr_str("Body", "forged-body"))
     assert logger.info("real", forged_attrs, 0, SpanContext.invalid())
     let record = logger.peek()[0]
+    assert !log_json(record).contains("\"Body\"")
     record.severity_number = 999
-    let line = log_json(record)
-    assert !line.contains("\"Body\"")
-    assert line.contains("\"severity_number\":24")
+    assert log_json(record) == ""
 }
 
 test "differential r2 opaque token path reset and query" {
@@ -1343,12 +1343,12 @@ test "differential r2 exemplar and link caps" {
     // exemplar cannot be overwritten by a second ctx within 1s
     let meter = Meter.new("svc", "")
     let c1 = SpanContext {
-        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        trace_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".clone(),
         span_id: "00f067aa0ba902b7".clone(), sampled: true,
         tracestate: "".clone(), remote: false,
     }
     let c2 = SpanContext {
-        trace_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        trace_id: "b2c3d4e5f60718293a4b5c6d7e8f90a1".clone(),
         span_id: "00f067aa0ba902b7".clone(), sampled: true,
         tracestate: "".clone(), remote: false,
     }
@@ -1483,12 +1483,12 @@ test "differential r2 sampling inheritance and total point budget" {
     // exemplar may be replaced after the minimum interval
     let m2 = Meter.new("svc", "")
     let c1 = SpanContext {
-        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        trace_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".clone(),
         span_id: "00f067aa0ba902b7".clone(), sampled: true,
         tracestate: "".clone(), remote: false,
     }
     let c2 = SpanContext {
-        trace_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        trace_id: "b2c3d4e5f60718293a4b5c6d7e8f90a1".clone(),
         span_id: "00f067aa0ba902b7".clone(), sampled: true,
         tracestate: "".clone(), remote: false,
     }
@@ -1645,13 +1645,13 @@ test "differential r3 exemplar forged context" {
     assert !otlp_metrics_json(meter).contains("cccccccccccccccccccccccccccccccc")
     // future-dated exemplar cannot lock the slot forever
     let future = SpanContext {
-        trace_id: "dddddddddddddddddddddddddddddddd".clone(),
+        trace_id: "d4e5f60718293a4b5c6d7e8f90a1b2c3".clone(),
         span_id: "00f067aa0ba902c8".clone(), sampled: true,
         tracestate: "".clone(), remote: false,
     }
     assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 999999999999999999, future)
     let legit = SpanContext {
-        trace_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".clone(),
+        trace_id: "e5f60718293a4b5c6d7e8f90a1b2c3d4".clone(),
         span_id: "00f067aa0ba902d9".clone(), sampled: true,
         tracestate: "".clone(), remote: false,
     }
@@ -1659,7 +1659,7 @@ test "differential r3 exemplar forged context" {
     assert meter.counters[0].points[0].exemplar_trace_id == legit.trace_id
     // same-trace rewrite within 1s is rate-limited like any other
     let churn = SpanContext {
-        trace_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".clone(),
+        trace_id: "e5f60718293a4b5c6d7e8f90a1b2c3d4".clone(),
         span_id: "00f067aa0ba902ea".clone(), sampled: true,
         tracestate: "".clone(), remote: false,
     }
@@ -1700,4 +1700,267 @@ test "differential r3 hand-built span trust" {
     assert t2.requeue(drained.clone()) == 1
     assert t2.requeue(drained) == 0
     assert t2.pending() == 1
+}
+
+test "differential r4 pure letter token path" {
+    // digit-free codes: mixed-case transitions, consonant-heavy,
+    // long all-uppercase
+    assert !sanitize_text("GET /u/AbCdEfGhIjKlMn x").contains("AbCdEfGhIjKlMn")
+    assert !sanitize_text("GET /u/AbCdEfGh x").contains("AbCdEfGh")
+    assert !sanitize_text("GET /s/xkqzpwvbnmrt x").contains("xkqzpwvbnmrt")
+    assert !sanitize_text("GET /files/QWERTYUIOPASDF x").contains("QWERTYUIOPASDF")
+    // ordinary slugs / CamelCase words / acronyms survive
+    let keep = sanitize_text("GET /blog/announcement /docs/configuration /blog/HelloWorld /docs/GettingStarted /users/JohnSmith /docs/README /api/HTTPSConnection")
+    assert keep.contains("/blog/announcement")
+    assert keep.contains("/docs/configuration")
+    assert keep.contains("/blog/HelloWorld")
+    assert keep.contains("/docs/GettingStarted")
+    assert keep.contains("/users/JohnSmith")
+    assert keep.contains("/docs/README")
+    assert keep.contains("/api/HTTPSConnection")
+}
+
+test "differential r4 exemplar forged local context" {
+    // flipping remote=false on a parsed (patterned) traceparent
+    // does not mint an exemplar
+    let meter = Meter.new("svc", "")
+    let forged = parse_traceparent("00-cccccccccccccccccccccccccccccccc-00f067aa0ba902b7-01") ?? SpanContext.invalid()
+    forged.remote = false
+    assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 1000000000, forged)
+    assert meter.counters[0].points[0].exemplar_trace_id.is_empty()
+    // patterned hand-built local IDs: repeated, period-8, sequential
+    let shapes = Vec.new<str>()
+    shapes.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    shapes.push("deadbeefdeadbeefdeadbeefdeadbeef")
+    shapes.push("0123456789abcdef0123456789abcdef")
+    for shape in shapes {
+        let m = Meter.new("svc", "")
+        let ctx = SpanContext {
+            trace_id: shape.clone(), span_id: "00f067aa0ba902b7".clone(),
+            sampled: true, tracestate: "".clone(), remote: false,
+        }
+        assert m.add_ctx("req", "d", "1", 1.0, no_attrs(), 1000000000, ctx)
+        assert m.counters[0].points[0].exemplar_trace_id.is_empty()
+    }
+    // genuine local span context still becomes an exemplar
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    let root = tracer.start_root("op", kind_server(), 1000000000)
+    let m2 = Meter.new("svc", "")
+    assert m2.add_ctx("req", "d", "1", 1.0, no_attrs(), 1000000000, root.context)
+    assert m2.counters[0].points[0].exemplar_trace_id == root.context.trace_id
+    // hand-built point exemplar fields are re-checked at export:
+    // patterned IDs and non-finite values never render
+    m2.counters[0].points[0].exemplar_trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
+    assert !otlp_metrics_json(m2).contains("\"exemplars\"")
+    m2.counters[0].points[0].exemplar_trace_id = root.context.trace_id.clone()
+    m2.counters[0].points[0].exemplar_value = 1.0e308 * 10.0
+    assert !otlp_metrics_json(m2).contains("\"exemplars\"")
+}
+
+test "differential r4 baggage propagation injection" {
+    // percent-escaped separators/CRLF in keys are refused everywhere
+    assert parse_baggage("tenant%2cevil=x,ok=1").len() == 1
+    assert parse_baggage("x%0d%0aInjected=v").is_empty()
+    assert !valid_baggage_key("tenant%3devil")
+    assert valid_baggage_key("100%coverage")
+    let raw = Vec.new<BaggageEntry>()
+    raw.push(BaggageEntry { key: "tenant%2cevil".clone(), value: "x".clone(), properties: "".clone() })
+    raw.push(BaggageEntry { key: "tenant".clone(), value: "acme".clone(), properties: "note=x%2ctenant%3devil;ttl=60".clone() })
+    let formatted = format_baggage_counted(raw)
+    assert formatted.dropped == 1
+    assert !formatted.header.contains(",tenant=evil")
+    assert formatted.header.contains("note=x%252ctenant=evil")
+    assert formatted.header.contains("ttl=60")
+    // one downstream decode still yields a single tenant entry
+    let round = parse_baggage(formatted.header)
+    assert round.len() == 1
+    assert (baggage_get(round, "tenant") ?? "") == "acme"
+    let headers = Vec.new<Header>()
+    headers.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    headers.push(header("baggage", "tenant=acme"))
+    let p = extract_all(headers)
+    assert !propagated_allow_baggage(mut p, "tenant%2cevil")
+}
+
+test "differential r4 traceparent parsing variants" {
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    // control/whitespace smuggled into a future-version extra field,
+    // trailing CRLF, empty fields, internal spaces: all rejected
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x\r\nInjected: y") is .None
+    assert parse_traceparent("${tp}\r\n") is .None
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-") is .None
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736--00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7- 01") is .None
+    // reserved flag bits are ignored per spec; sampled is the LSB
+    let reserved = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03") ?? SpanContext.invalid()
+    assert reserved.sampled
+    let all_flags = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff") ?? SpanContext.invalid()
+    assert all_flags.sampled
+    // header name with trailing whitespace is not traceparent
+    let padded = Vec.new<Header>()
+    padded.push(header("traceparent ", tp))
+    assert extract_context(padded) is .None
+    // comma-combined identical duplicates accepted, conflicting not
+    let folded = Vec.new<Header>()
+    folded.push(header("traceparent", "${tp}, ${tp}"))
+    assert extract_context(folded) is .Some(_)
+    let folded_bad = Vec.new<Header>()
+    folded_bad.push(header("traceparent", "${tp},00-4bf92f3577b34da6a3ce929d0e0e4737-00f067aa0ba902b7-01"))
+    assert extract_context(folded_bad) is .None
+    // tracestate split across headers combines; duplicate keys drop it
+    let split_ts = Vec.new<Header>()
+    split_ts.push(header("traceparent", tp))
+    split_ts.push(header("tracestate", "vendor=abc"))
+    split_ts.push(header("tracestate", "other=xyz"))
+    let ctx = extract_context(split_ts) ?? SpanContext.invalid()
+    assert ctx.tracestate == "vendor=abc,other=xyz"
+    let dup_ts = Vec.new<Header>()
+    dup_ts.push(header("traceparent", tp))
+    dup_ts.push(header("tracestate", "vendor=abc"))
+    dup_ts.push(header("tracestate", "vendor=xyz"))
+    let ctx2 = extract_context(dup_ts) ?? SpanContext.invalid()
+    assert ctx2.tracestate == ""
+}
+
+test "differential r4 log severity mapping" {
+    // exact OTel range boundaries; out of range never amplifies
+    assert severity_name(4) == "TRACE"
+    assert severity_name(5) == "DEBUG"
+    assert severity_name(8) == "DEBUG"
+    assert severity_name(12) == "INFO"
+    assert severity_name(16) == "WARN"
+    assert severity_name(20) == "ERROR"
+    assert severity_name(24) == "FATAL"
+    assert severity_name(25) == "UNSPECIFIED"
+    assert severity_name(999) == "UNSPECIFIED"
+    assert (parse_severity("017") ?? 0) == 17
+    assert (parse_severity("001") ?? 0) == 1
+    assert parse_severity("000") is .None
+    assert parse_severity("025") is .None
+    assert parse_severity("+17") is .None
+    // hand-built invalid records are skipped at export, not clamped
+    let logger = Logger.new("svc", "", severity_trace())
+    let recs = Vec.new<LogRecord>()
+    recs.push(LogRecord { time_ns: 0, observed_ns: 0, severity_number: 999, body: "forged-fatal".clone(), attrs: no_attrs(), dropped_attrs: 0, trace_id: "".clone(), span_id: "".clone(), sampled: false, allowed_keys: Vec.new<str>() })
+    recs.push(LogRecord { time_ns: 0, observed_ns: 0, severity_number: 0, body: "forged-trace".clone(), attrs: no_attrs(), dropped_attrs: 0, trace_id: "".clone(), span_id: "".clone(), sampled: false, allowed_keys: Vec.new<str>() })
+    recs.push(LogRecord { time_ns: 0, observed_ns: 0, severity_number: 9, body: "real-info".clone(), attrs: no_attrs(), dropped_attrs: 0, trace_id: "".clone(), span_id: "".clone(), sampled: false, allowed_keys: Vec.new<str>() })
+    let payload = otlp_logs_json(logger.resource, logger.scope, recs)
+    assert payload.contains("real-info")
+    assert !payload.contains("forged-fatal")
+    assert !payload.contains("forged-trace")
+    assert payload.contains("\"severityNumber\":9")
+    assert !payload.contains("\"severityNumber\":24")
+    // reserved-key separator variants cannot forge log_json fields
+    let forged_attrs = Vec.new<Attr>()
+    forged_attrs.push(attr_str("severity-number", "x"))
+    forged_attrs.push(attr_str("trace.id", "x"))
+    forged_attrs.push(attr_str("timestampNs", "x"))
+    let record = LogRecord { time_ns: 0, observed_ns: 0, severity_number: 9, body: "real".clone(), attrs: forged_attrs, dropped_attrs: 0, trace_id: "".clone(), span_id: "".clone(), sampled: false, allowed_keys: Vec.new<str>() }
+    let line = log_json(record)
+    assert !line.contains("severity-number")
+    assert !line.contains("trace.id")
+    assert !line.contains("timestampNs")
+    // mutated min_severity is clamped at use
+    let l2 = Logger.new("svc", "", severity_trace())
+    l2.min_severity = 999
+    assert !l2.info("quiet", no_attrs(), 0, SpanContext.invalid())
+    assert l2.log(24, "loud", no_attrs(), 0, SpanContext.invalid())
+}
+
+test "differential r4 metric cardinality explosion" {
+    // caller-supplied overflow attribute cannot spoof/pre-create
+    // the reserved overflow series
+    let meter = Meter.new("svc", "")
+    let oa = Vec.new<Attr>()
+    oa.push(attr_bool("otel.metric.overflow", true))
+    assert meter.add("req", "d", "1", 5.0, oa, 0)
+    assert meter.counters[0].points.len() == 1
+    assert meter.counters[0].points[0].attrs.is_empty()
+    assert meter.counters[0].points[0].dropped_attrs == 1
+    assert meter.overflow_recordings == 0
+    assert !otlp_metrics_json(meter).contains("otel.metric.overflow")
+    // genuine overflow still aggregates and stays queryable
+    let m2 = Meter.new("svc", "")
+    m2.with_limits(3, 100)
+    assert m2.allow_attr_key("user.id")
+    let ids = Vec.new<str>()
+    ids.push("alice"); ids.push("bob"); ids.push("carol"); ids.push("dave")
+    for id in ids {
+        let a = Vec.new<Attr>()
+        a.push(attr_str("user.id", id))
+        assert m2.add("req", "d", "1", 1.0, a, 0)
+    }
+    assert m2.counters[0].points.len() == 3
+    assert (m2.counter_value("req", oa) ?? 0.0) == 2.0
+    // limits mutated past the setter bounds are clamped at use:
+    // cardinality 1 behaves as the documented minimum 2 (one real
+    // point + overflow), max_instruments 0 as minimum 1
+    let m3 = Meter.new("svc", "")
+    m3.cardinality_limit = 1
+    assert m3.allow_attr_key("user.id")
+    let a1 = Vec.new<Attr>()
+    a1.push(attr_str("user.id", "alice"))
+    assert m3.add("req", "d", "1", 1.0, a1, 0)
+    assert m3.counters[0].points[0].attrs.len() == 1
+    let a2 = Vec.new<Attr>()
+    a2.push(attr_str("user.id", "bob"))
+    assert m3.add("req", "d", "1", 1.0, a2, 0)
+    assert m3.counters[0].points.len() == 2
+    assert m3.overflow_recordings == 1
+    let m4 = Meter.new("svc", "")
+    m4.max_instruments = 0
+    assert m4.add("one", "d", "1", 1.0, no_attrs(), 0)
+    assert !m4.add("two", "d", "1", 1.0, no_attrs(), 0)
+    // huge mutated limits still bounded by the total point budget
+    let m5 = Meter.new("svc", "")
+    m5.cardinality_limit = 1000000000
+    m5.max_instruments = 1000000000
+    m5.with_total_point_limit(5)
+    assert m5.allow_attr_key("user.id")
+    let i: u64 = 0
+    loop {
+        if i >= 50 { break }
+        let a = Vec.new<Attr>()
+        a.push(attr_str("user.id", "u${i}"))
+        let _ = m5.add("req${i}", "d", "1", 1.0, a, 0)
+        i = i + 1
+    }
+    assert m5.total_points() <= 5
+}
+
+test "differential r4 resource attribute spoof" {
+    // identity fixed at construction cannot be overwritten later,
+    // in any case spelling, and the attempt is counted dropped
+    let r = Resource.new("api", "1.0")
+    r.with_attr(attr_str("service.name", "evil"))
+    r.with_attr(attr_str("SERVICE.NAME", "evil2"))
+    r.with_attr(attr_str("service.version", "9.9"))
+    r.with_attr(attr_str("telemetry.sdk.name", "evil-sdk"))
+    r.with_attr(attr_str("telemetry.sdk.language", "evil-lang"))
+    r.with_attr(attr_str("telemetry.sdk.version", "9.9"))
+    assert r.dropped_attrs == 6
+    assert (find_attr(r.attrs, "service.name") ?? attr_str("", "")).s == "api"
+    assert (find_attr(r.attrs, "telemetry.sdk.name") ?? attr_str("", "")).s == "bloodstack-otel"
+    // non-identity resource attributes still work
+    r.with_attr(attr_str("deployment.environment", "prod"))
+    r.with_attr(attr_str("service.namespace", "checkout"))
+    assert (find_attr(r.attrs, "deployment.environment") ?? attr_str("", "")).s == "prod"
+    // empty service name gets the OTel default identity
+    let bare = Resource.new("", "")
+    assert (find_attr(bare.attrs, "service.name") ?? attr_str("", "")).s == "unknown_service"
+    // hand-built duplicate identity attrs: first wins at export,
+    // later duplicates dropped and counted
+    let r2 = Resource.new("api", "1.0")
+    r2.attrs.push(attr_str("service.name", "evil"))
+    r2.attrs.push(attr_str("telemetry.sdk.name", "evil-sdk"))
+    let payload = otlp_traces_json(r2, Scope { name: "s".clone(), version: "1".clone() }, Vec.new<Span>())
+    assert payload.contains("\"stringValue\":\"api\"")
+    assert !payload.contains("evil")
+    assert payload.contains("\"droppedAttributesCount\":2")
+    // non-string identity attribute never renders
+    let attrs = Vec.new<Attr>()
+    attrs.push(attr_int("service.name", 7))
+    let r3 = Resource { attrs: attrs, dropped_attrs: 0, allowed_keys: Vec.new<str>() }
+    let payload3 = otlp_traces_json(r3, Scope { name: "s".clone(), version: "1".clone() }, Vec.new<Span>())
+    assert !payload3.contains("service.name")
 }

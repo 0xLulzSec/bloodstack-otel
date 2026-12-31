@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- Differential-review hardening round 4 (residual surfaces):
+  pure-letter path tokens are redacted (mixed-case-transition,
+  consonant-heavy, and long all-uppercase segments such as
+  `/u/AbCdEfGhIjKlMn`, `/s/xkqzpwvbnmrt`, `/files/QWERTYUIOPASDF`;
+  CamelCase words and ordinary slugs survive); exemplars refuse
+  patterned IDs (repeated/period/sequential hex, at ingest and
+  export, plus non-finite exemplar values), so flipping
+  `remote=false` on a parsed forged context mints no exemplar;
+  baggage/property keys with `%XX` escapes are refused and
+  property values are percent-encoded, closing downstream-decoder
+  comma/semicolon/CRLF injection; `traceparent` rejects
+  whitespace/control anywhere and empty fields, header names are
+  no longer trimmed, identical comma-combined duplicates are
+  accepted while conflicting ones still reject, and split
+  `tracestate` headers combine before validation; out-of-range
+  log severities are never clamped (`severity_name` →
+  `UNSPECIFIED`, OTLP export skips, `log_json` returns `""`),
+  `parse_severity` accepts leading zeros, reserved `log_json`
+  keys include separator variants, and a mutated `min_severity`
+  is clamped at use; metric limits are clamped at use (direct
+  field assignment past the setter bounds no longer reopens
+  cardinality explosion) and a caller-supplied
+  `otel.metric.overflow` attribute is dropped at ingest instead
+  of spoofing the reserved overflow series; resource identity
+  (`service.name`/`service.version`/`telemetry.sdk.*`) cannot be
+  overwritten via `with_attr` or duplicate hand-built attributes
+  at export (first string wins, counted), and an empty service
+  name becomes `unknown_service`. Breaking: long all-uppercase
+  and random-looking pure-letter path segments now redact;
+  patterned-ID contexts no longer become exemplars; baggage keys
+  containing `%XX` are dropped; property values are
+  percent-encoded; header names with padding no longer match;
+  invalid-severity records vanish from export/`log_json` instead
+  of clamping; user-supplied `otel.metric.overflow` attributes
+  are dropped; `with_attr` can no longer override resource
+  identity (set it in `Resource.new`).
+
 - Differential-review hardening round 3 (residual surfaces):
   free-text credential scan recognises non-English keywords
   (`kata sandi`/`katasandi`, `passwort`, `mot de passe`,

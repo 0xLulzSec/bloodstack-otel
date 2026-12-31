@@ -492,9 +492,36 @@ pub fn SpanContext.traceparent(c: SpanContext) -> str {
 // Strict W3C traceparent parsing: lowercase hex, version != ff, version
 // 00 has exactly four fields, IDs non-zero, flags two hex digits.
 // Future versions may carry extra fields, which are ignored per spec.
+// Differential r4: no whitespace/control/non-ASCII anywhere in the
+// value (a CRLF smuggled into a future-version extra field is a
+// header-injection differential, even though injection here renders
+// canonically), and no empty fields (trailing/double dashes).
+// Reserved flag bits are ignored per spec: only the sampled LSB
+// is read, so "03"/"ff" are sampled.
 pub fn parse_traceparent(s: str) -> Option<SpanContext> {
-    let parts = s.trim().split("-")
+    // CR/LF/control anywhere in the raw value (even trailing, where
+    // trim would hide it) rejects; only space/tab OWS may pad.
+    let ri: u64 = 0
+    loop {
+        if ri >= s.len() { break }
+        let rb = s.byte(ri)
+        if rb < 32 && rb != 9 { return .None }
+        if rb == 127 { return .None }
+        ri = ri + 1
+    }
+    let value = s.trim()
+    let vi: u64 = 0
+    loop {
+        if vi >= value.len() { break }
+        let b = value.byte(vi)
+        if b <= 32 || b >= 127 { return .None }
+        vi = vi + 1
+    }
+    let parts = value.split("-")
     if parts.len() < 4 { return .None }
+    for part in parts {
+        if part.is_empty() { return .None }
+    }
     let version = parts[0]
     if version.len() != 2 || !is_lower_hex(version) || version == "ff" { return .None }
     if version == "00" && parts.len() != 4 { return .None }
@@ -690,17 +717,34 @@ pub struct Resource {
 
 pub fn Resource.new(service_name: str, service_version: str) -> Resource {
     let attrs = Vec.new<Attr>()
-    attrs.push(attr_str("service.name", service_name))
-    if !service_version.is_empty() {
-        attrs.push(attr_str("service.version", service_version))
+    // Empty/blank service name becomes the OTel default rather than
+    // an empty identity that merges unrelated services downstream.
+    let name = sanitize_text(service_name).trim()
+    attrs.push(attr_str("service.name",
+        if name.is_empty() { "unknown_service" } else { name }))
+    if !service_version.trim().is_empty() {
+        attrs.push(attr_str("service.version", service_version.trim()))
     }
     attrs.push(attr_str("telemetry.sdk.name", "bloodstack-otel"))
     attrs.push(attr_str("telemetry.sdk.language", "blood"))
     Resource { attrs: attrs, dropped_attrs: 0, allowed_keys: Vec.new<str>() }
 }
 
+// Identity keys fixed at construction (differential r4): a later
+// with_attr — e.g. resource attributes parsed from environment /
+// config — must not overwrite service.name/version or claim a
+// different telemetry SDK. Case variants count too: previously
+// "SERVICE.NAME" upserted over the genuine key with a redacted
+// value. Set identity through Resource.new instead.
+fn reserved_resource_key(key: str) -> bool {
+    let k = ascii_lower(key)
+    k == "service.name" || k == "service.version"
+        || k == "telemetry.sdk.name" || k == "telemetry.sdk.language"
+        || k == "telemetry.sdk.version"
+}
+
 pub fn Resource.with_attr(mut r: Resource, attr: Attr) {
-    if !valid_attr_key(attr.key) {
+    if !valid_attr_key(attr.key) || reserved_resource_key(attr.key) {
         r.dropped_attrs = r.dropped_attrs + 1
         return
     }

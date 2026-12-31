@@ -27,7 +27,30 @@ fn honest_dropped_kept(attrs: Vec<Attr>, kept: Vec<Attr>, recorded: u64, allowed
 }
 
 fn resource_json(r: Resource) -> str {
-    "{\"attributes\":${attrs_json_for(signal_resource(), r.attrs, r.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_for(signal_resource(), r.attrs, r.dropped_attrs, r.allowed_keys)}}"
+    // Reserved identity keys (differential r4): first occurrence
+    // wins and must be a string, even for a hand-built Resource
+    // whose attrs bypassed with_attr. A later duplicate
+    // service.name / telemetry.sdk.name (any case, any type) is
+    // dropped and counted, never upserted over the genuine value
+    // by the generic last-wins normalisation.
+    let filtered = Vec.new<Attr>()
+    let seen_reserved = Vec.new<str>()
+    for a in r.attrs {
+        if reserved_resource_key(a.key) {
+            let k = ascii_lower(a.key)
+            let seen = false
+            for s in seen_reserved { if s == k { seen = true } }
+            if seen || a.kind != 0 { continue }
+            seen_reserved.push(k)
+        }
+        filtered.push(a.clone())
+    }
+    let emitted = normalize_attrs_for(
+        signal_resource(), filtered, max_attrs_per_set(), r.allowed_keys).attrs.len()
+    let excess = if r.attrs.len() > emitted {
+        r.attrs.len() - emitted
+    } else { 0 }
+    "{\"attributes\":${attrs_json_for(signal_resource(), filtered, r.allowed_keys)},\"droppedAttributesCount\":${r.dropped_attrs + excess}}"
 }
 
 fn scope_json(s: Scope) -> str {
@@ -137,7 +160,11 @@ pub fn Tracer.peek_json(mut t: Tracer) -> str {
 }
 
 fn exemplar_json(trace_id: str, span_id: str, value: f64, time_ns: u64) -> str {
+    // Hand-built points re-checked here: patterned IDs and
+    // non-finite values never render as exemplars (r4).
     if !valid_trace_id(trace_id) || !valid_span_id(span_id) { return "" }
+    if patterned_hex_id(trace_id) || patterned_hex_id(span_id) { return "" }
+    if !finite(value) { return "" }
     ",\"exemplars\":[{\"filteredAttributes\":[],\"timeUnixNano\":\"${time_ns}\",\"asDouble\":${json_f64(value)},\"spanId\":${json_str(span_id)},\"traceId\":${json_str(trace_id)}}]"
 }
 
@@ -245,12 +272,18 @@ pub fn otlp_metrics_json(m: Meter) -> str {
 pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>) -> str {
     let out = "{\"resourceLogs\":[{\"resource\":${resource_json(resource)},\"scopeLogs\":[{\"scope\":${scope_json(scope)},\"logRecords\":["
     let i: u64 = 0
+    let emitted: u64 = 0
     loop {
         if i >= records.len() || i >= max_log_records() { break }
-        if i > 0 { out.push(",") }
         let r = records[i]
-        let sev = if r.severity_number < 1 { 1 }
-            else if r.severity_number > 24 { 24 } else { r.severity_number }
+        i = i + 1
+        // Out-of-range severity is skipped, never clamped into a
+        // forged TRACE/FATAL (differential r4), matching
+        // Logger.log/requeue and invalid-span export.
+        if !valid_severity(r.severity_number) { continue }
+        if emitted > 0 { out.push(",") }
+        emitted = emitted + 1
+        let sev = r.severity_number
         out.push("{\"timeUnixNano\":\"${r.time_ns}\",\"observedTimeUnixNano\":\"${r.observed_ns}\"")
         out.push(",\"severityNumber\":${sev},\"severityText\":${json_str(severity_name(sev))}")
         out.push(",\"body\":{\"stringValue\":${json_str(sanitize_text(r.body))}},\"attributes\":${attrs_json_for(signal_log(), r.attrs, r.allowed_keys)},\"droppedAttributesCount\":${honest_dropped_for(signal_log(), r.attrs, r.dropped_attrs, r.allowed_keys)}")
@@ -259,7 +292,6 @@ pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>)
             out.push(",\"traceId\":${json_str(r.trace_id)},\"spanId\":${json_str(r.span_id)},\"flags\":${flags}")
         }
         out.push("}")
-        i = i + 1
     }
     out.push("]}]}]}")
     out

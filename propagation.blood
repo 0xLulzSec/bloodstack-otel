@@ -32,10 +32,14 @@ pub fn ascii_lower(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
+// Header names match case-insensitively but are NOT trimmed
+// (differential r4): "traceparent " with trailing whitespace is a
+// different header to intermediaries, so accepting it here is a
+// parser differential / smuggling surface.
 pub fn find_header(headers: Vec<Header>, name: str) -> Option<str> {
     let want = ascii_lower(name)
     for h in headers {
-        if ascii_lower(h.name.trim()) == want { return .Some(h.value.clone()) }
+        if ascii_lower(h.name) == want { return .Some(h.value.clone()) }
     }
     .None
 }
@@ -44,7 +48,7 @@ fn find_all_headers(headers: Vec<Header>, name: str) -> Vec<str> {
     let want = ascii_lower(name)
     let out = Vec.new<str>()
     for h in headers {
-        if ascii_lower(h.name.trim()) == want { out.push(h.value.clone()) }
+        if ascii_lower(h.name) == want { out.push(h.value.clone()) }
     }
     out
 }
@@ -140,12 +144,20 @@ pub fn max_baggage_value_len() -> u64 { 1024 }
 
 // RFC 7230 token: the only legal baggage/property key shape. This is
 // what blocks CRLF/comma/semicolon header injection through keys.
+// A %XX escape is also refused (differential r4): "%" is a token
+// character, but a downstream parser that percent-decodes keys would
+// read "tenant%2cevil" / "x%0d%0aInjected" as a separator / CRLF
+// injection, the same decoder differential the sensitive-key check
+// already defends against.
 pub fn valid_baggage_key(key: str) -> bool {
     if key.is_empty() || key.len() > 128 { return false }
     let i: u64 = 0
     loop {
         if i >= key.len() { break }
         let b = key.byte(i)
+        if b == 37 && i + 2 < key.len()
+            && is_hex_byte(key.byte(i + 1))
+            && is_hex_byte(key.byte(i + 2)) { return false }
         let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
             || (b >= 97 && b <= 122)
             || b == 33 || b == 35 || b == 36 || b == 37 || b == 38
@@ -187,7 +199,12 @@ fn clean_baggage_properties(props: str) -> str {
                 i = i + 1
             }
             if bad { continue }
-            piece = "${key}=${sanitize_text(value)}"
+            // Percent-encode like a baggage value (differential r4):
+            // sanitize_text decodes some escapes (%3d -> =) and a raw
+            // %2c/%3b left in the piece would decode downstream into
+            // a comma/semicolon member injection. Encoding the %
+            // itself keeps one downstream decode harmless.
+            piece = "${key}=${baggage_pct_encode(sanitize_text(value))}"
         } else {
             piece = key.clone()
         }
@@ -508,16 +525,29 @@ pub fn extract_context(headers: Vec<Header>) -> Option<SpanContext> {
     if tps.is_empty() { return .None }
     // Conflicting duplicate traceparent headers are ambiguous
     // (request-smuggling surface): reject the context outright.
-    // Identical duplicates are harmless and accepted.
+    // Identical duplicates are harmless and accepted, including the
+    // comma-combined form some intermediaries produce by folding
+    // repeated headers into one value (differential r4); a
+    // traceparent itself never contains a comma.
+    let values = Vec.new<str>()
     for v in tps {
-        if v.trim() != tps[0].trim() { return .None }
+        for piece in v.split(",") {
+            values.push(piece.trim().clone())
+        }
     }
-    let parsed = parse_traceparent(tps[0])
+    if values.is_empty() { return .None }
+    for v in values {
+        if v != values[0] { return .None }
+    }
+    let parsed = parse_traceparent(values[0])
     if parsed is .None { return .None }
     let ctx = parsed ?? SpanContext.invalid()
+    // Tracestate may arrive split across several headers; combine
+    // in order and validate the whole (duplicate keys across the
+    // split still reject via the grammar check).
     let tss = find_all_headers(headers, "tracestate")
-    if tss.len() == 1 {
-        ctx.tracestate = clean_tracestate(tss[0])
+    if !tss.is_empty() {
+        ctx.tracestate = clean_tracestate(std.text.join(tss, ","))
     }
     .Some(ctx)
 }

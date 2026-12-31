@@ -31,11 +31,11 @@ mints predictable, colliding IDs across replicas;
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-otel@v0.1.0 --name bloodstack_otel
-```
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
-Or vendor the package and add it as a path dependency in `package.blood`.
+```blood
+Dep { name: "bloodstack_otel", source: .Path { path: "../bloodstack-otel" }, caps: [] }
+```
 
 ## Traces
 
@@ -109,7 +109,11 @@ let payload = bloodstack_otel.otlp_metrics_json(meter)   // /v1/metrics
   (default 20000, `Meter.with_total_point_limit`) bounds total
   series across instruments; non-allowlisted metric attributes are
   dropped (counted) rather than kept as redacted placeholders, so
-  junk key names cannot mint series. Negative histogram values and
+  junk key names cannot mint series. Limits are clamped at use as
+  well as in the setters, and a caller-supplied
+  `otel.metric.overflow` attribute is dropped at ingest — that key
+  is reserved for the SDK's own overflow point (which stays
+  queryable via `counter_value`). Negative histogram values and
   sums that would overflow to Infinity are rejected, and
   `prune_stale(now_ns, ttl_ns)` drops dead series. Histograms track
   count/sum/min/max and bucket counts, with `mean()` and an
@@ -120,7 +124,11 @@ let payload = bloodstack_otel.otlp_metrics_json(meter)   // /v1/metrics
   cannot churn the slot, and a future-dated exemplar cannot lock
   it). A remote/propagated context is never an exemplar — its
   trace ID and sampled flag are caller-of-the-request chosen —
-  pass the local child span's context instead.
+  pass the local child span's context instead. Patterned IDs
+  (`aaaa…`, `deadbeefdeadbeef`, sequential hex) are also refused,
+  so flipping `remote=false` on a parsed context with a forged
+  test-style ID mints no exemplar; a random-looking hand-built
+  local context remains caller trust.
 
 ## Structured logs
 
@@ -138,10 +146,14 @@ valid range 1–24), minimum-severity filtering, a bounded buffer
 where a severe record evicts the least severe buffered one instead
 of losing to it, dropped/filtered/invalid counters, and automatic
 trace/span correlation from the span context. Reserved attribute
-keys (`body`, `severity`, `trace_id`, …) cannot forge `log_json`
-fields. `parse_severity` accepts names and numeric 1–24, after
-encoding normalisation (fullwidth/zero-width spellings parse as the
-same severity).
+keys (`body`, `severity`, `trace_id`, … — including separator
+variants like `severity-number` / `trace.id`) cannot forge
+`log_json` fields. `parse_severity` accepts names and numeric
+1–24 (leading zeros allowed), after encoding normalisation
+(fullwidth/zero-width spellings parse as the same severity).
+Out-of-range severities are never clamped into a forged
+TRACE/FATAL: `severity_name` returns `UNSPECIFIED`, OTLP export
+skips the record, and `log_json` returns `""`.
 
 ## Context propagation
 
@@ -157,14 +169,20 @@ let span = tracer.start_child(propagated.span, "handle", bloodstack_otel.kind_se
 
 `traceparent` parsing is strict (lowercase hex, version ≠ `ff`,
 non-zero IDs, version `00` has exactly four fields; future versions may
-carry extra fields). Conflicting duplicate `traceparent` headers
-reject the context; multiple `baggage` headers combine. `tracestate`
-is grammar-validated (including duplicate-key rejection) and dropped
-if malformed. Baggage keys must be RFC 7230 tokens (no CRLF/comma
-header injection), sensitive keys (`session`, `token`, `cookie`, …)
-are dropped on parse and can never be set or forwarded, properties
-are re-validated, and the header is capped at 64 entries / 8192
-bytes. Baggage keys (and property keys) dedup **case-insensitively**,
+carry extra fields, but no whitespace/control anywhere in the value
+and no empty fields; reserved flag bits are ignored, sampled is the
+LSB). Header names match case-insensitively but are not trimmed, so
+`traceparent ` with trailing whitespace is a different header.
+Conflicting duplicate `traceparent` headers reject the context
+(identical duplicates, including comma-combined form, are accepted);
+multiple `baggage` headers combine, and `tracestate` split across
+headers combines before grammar validation (including duplicate-key
+rejection) and is dropped if malformed. Baggage keys must be RFC 7230
+tokens with no `%XX` escapes (no CRLF/comma header injection, even
+through a downstream percent-decoding parser), sensitive keys
+(`session`, `token`, `cookie`, …) are dropped on parse and can never
+be set or forwarded, properties are re-validated and percent-encoded,
+and the header is capped at 64 entries / 8192 bytes. Baggage keys (and property keys) dedup **case-insensitively**,
 last wins, so `tenant`/`TENANT` cannot smuggle two values; the
 forwarding allowlist still matches exactly, so a case variant is
 never forwarded under another spelling's allowance. Attribute keys
@@ -235,9 +253,11 @@ separators, non-English credential keywords — `kata sandi`,
 `密码`, `パスワード`, … — and accented spellings like `pässword`,
 matched without rewriting the exported text), opaque credentials
 as path segments (`/password/reset/<token>`, `/users/<uuid>`, long
-digit IDs, and short opaque codes after any segment —
-`/u/Ab3xY9q`, `/s/x7k9p2q8` — while slugs with trailing numbers
-and version segments survive) and
+digit IDs, short opaque codes after any segment —
+`/u/Ab3xY9q`, `/s/x7k9p2q8` — and pure-letter codes
+(`/u/AbCdEfGhIjKlMn`, consonant-heavy or long all-uppercase runs),
+while slugs with trailing numbers, CamelCase words, and version
+segments survive) and
 query parameters (`?code=`, `&state=`, `?sig=`), standalone opaque
 tokens (long mixed-case runs, long hex, padded base64, card-length
 digit runs; a bare 32-hex trace ID or UUID is kept for correlation),
@@ -256,7 +276,11 @@ same span cannot be buffered twice, so a hand-built span cannot
 bypass a sampling cap below 1000. Payload builders cap one payload
 at a full buffer (4096 spans/records, the meter's point budget);
 batch larger volumes with peek/ack — ingest-side overflow is
-counted in `sdk_self_metrics_json`.
+counted in `sdk_self_metrics_json`. Resource identity is fixed at
+construction: `service.name`/`service.version`/`telemetry.sdk.*`
+cannot be overwritten by `with_attr` (any case) or by duplicate
+hand-built attributes at export (first string occurrence wins), and
+an empty service name becomes `unknown_service`.
 `Tracer`/`Meter`/`Logger` are not internally synchronised: use one
 owner per instance or an external lock.
 

@@ -159,6 +159,22 @@ fn clamped_total_point_limit(m: Meter) -> u64 {
     else { m.max_total_points }
 }
 
+// Limits are clamped at use as well as in with_limits (differential
+// r4): the fields are pub, so direct assignment past the documented
+// bounds (cardinality_limit = 10^9) must not reopen the cardinality
+// explosion the setters refuse.
+fn clamped_cardinality_limit(m: Meter) -> u64 {
+    if m.cardinality_limit < 2 { 2 }
+    else if m.cardinality_limit > 100000 { 100000 }
+    else { m.cardinality_limit }
+}
+
+fn clamped_max_instruments(m: Meter) -> u64 {
+    if m.max_instruments < 1 { 1 }
+    else if m.max_instruments > 100000 { 100000 }
+    else { m.max_instruments }
+}
+
 // One exemplar per point, replaced at most once per second: a
 // forged sampled context cannot churn the exemplar slot on every
 // recording (differential r3: no same-trace exemption — a forged
@@ -173,9 +189,56 @@ pub fn exemplar_min_replace_interval_ns() -> u64 { 1000000000 }
 // it was recorded. A remote (propagated) context is attacker-chosen
 // — trace ID and sampled flag alike — and is never an exemplar;
 // pass the local child span's context instead. A hand-built local
-// context remains caller trust, bounded by the replace interval.
+// context remains caller trust, bounded by the replace interval,
+// with one narrowing (differential r4): patterned IDs are refused.
+// Flipping remote=false on a parsed traceparent is the obvious
+// forgery, and the IDs that show up in forged/test contexts
+// (aaaa…, cccc…, deadbeefdeadbeef, 0123456789abcdef…) are exactly
+// the repeated-period / arithmetic shapes a ChaCha-minted ID
+// essentially never has. A random-looking hand-built ID still
+// passes — that residue is caller trust, stated plainly.
+fn patterned_hex_id(s: str) -> bool {
+    if s.len() < 8 { return false }
+    let period: u64 = 1
+    loop {
+        if period > 8 { break }
+        if s.len() % period == 0 {
+            let repeats = true
+            let i: u64 = period
+            loop {
+                if i >= s.len() { break }
+                if s.byte(i) != s.byte(i % period) {
+                    repeats = false
+                    break
+                }
+                i = i + 1
+            }
+            if repeats { return true }
+        }
+        period = period + 1
+    }
+    // Constant-difference hex sequence (0123456789abcdef…, fedc…).
+    let diff = (hex_val(s.byte(1)) + 16 - hex_val(s.byte(0))) % 16
+    if diff != 0 {
+        let arithmetic = true
+        let i: u64 = 1
+        loop {
+            if i >= s.len() { break }
+            if (hex_val(s.byte(i)) + 16 - hex_val(s.byte(i - 1))) % 16 != diff {
+                arithmetic = false
+                break
+            }
+            i = i + 1
+        }
+        if arithmetic { return true }
+    }
+    false
+}
+
 fn exemplar_ctx_ok(ctx: SpanContext) -> bool {
     ctx.is_valid() && ctx.sampled && !ctx.remote
+        && !patterned_hex_id(ctx.trace_id)
+        && !patterned_hex_id(ctx.span_id)
 }
 
 fn exemplar_replaceable(current_trace_id: str, current_time_ns: u64, ctx: SpanContext, time_ns: u64) -> bool {
@@ -270,7 +333,7 @@ priv fn Meter.counter_index(mut m: Meter, name: str, description: str, unit: str
         if m.counters[i].name == name { return i }
         i = i + 1
     }
-    if m.total_instruments() >= m.max_instruments { return m.counters.len() }
+    if m.total_instruments() >= clamped_max_instruments(m) { return m.counters.len() }
     m.counters.push(Counter {
         name: name.clone(),
         description: truncate_str(sanitize_text(description), 1024),
@@ -323,7 +386,7 @@ pub fn Meter.add_updown(mut m: Meter, name: str, description: str, unit: str, de
 }
 
 priv fn Meter.bump(mut m: Meter, idx: u64, delta: f64, attrs: Vec<Attr>, time_ns: u64, ctx: SpanContext) -> bool {
-    let clean = normalize_attrs_for(signal_metric(), attrs, max_attrs_per_set(), m.allowed_keys)
+    let clean = normalize_metric_ingest(attrs, max_attrs_per_set(), m.allowed_keys)
     let key = attrs_key(clean.attrs)
     let target = m.counters[idx].points.len()
     let overflow_at = m.counters[idx].points.len()
@@ -336,19 +399,19 @@ priv fn Meter.bump(mut m: Meter, idx: u64, delta: f64, attrs: Vec<Attr>, time_ns
         j = j + 1
     }
     if target >= m.counters[idx].points.len() {
-        if m.counters[idx].points.len() + 1 >= m.cardinality_limit
+        if m.counters[idx].points.len() + 1 >= clamped_cardinality_limit(m)
             && overflow_at >= m.counters[idx].points.len() {
             if m.total_points() >= clamped_total_point_limit(m) {
                 m.dropped_recordings = m.dropped_recordings + 1
                 return false
             }
             // Reserve the last slot for the overflow point.
-            let oclean = normalize_attrs_for(signal_metric(), overflow_attrs(), max_attrs_per_set(), m.allowed_keys)
+            let oclean = NormalizedAttrs { attrs: overflow_attrs(), dropped: 0 }
             m.counters[idx].points.push(new_point(oclean, 0.0, time_ns))
             overflow_at = m.counters[idx].points.len() - 1
             target = overflow_at
             m.overflow_recordings = m.overflow_recordings + 1
-        } else if m.counters[idx].points.len() >= m.cardinality_limit {
+        } else if m.counters[idx].points.len() >= clamped_cardinality_limit(m) {
             target = overflow_at
             m.overflow_recordings = m.overflow_recordings + 1
         } else if m.total_points() >= clamped_total_point_limit(m) {
@@ -384,6 +447,7 @@ priv fn Meter.bump(mut m: Meter, idx: u64, delta: f64, attrs: Vec<Attr>, time_ns
 }
 
 pub fn Meter.counter_value(m: Meter, name: str, attrs: Vec<Attr>) -> Option<f64> {
+    // Lookup (not ingest): the genuine overflow point stays queryable by its reserved attribute.
     let key = attrs_key(normalize_attrs_for(signal_metric(), attrs, max_attrs_per_set(), m.allowed_keys).attrs)
     for c in m.counters {
         if c.name == name {
@@ -411,7 +475,7 @@ pub fn Meter.record_gauge(mut m: Meter, name: str, description: str, unit: str, 
         i = i + 1
     }
     if idx >= m.gauges.len() {
-        if m.total_instruments() >= m.max_instruments {
+        if m.total_instruments() >= clamped_max_instruments(m) {
             m.dropped_instruments = m.dropped_instruments + 1
             return false
         }
@@ -423,7 +487,7 @@ pub fn Meter.record_gauge(mut m: Meter, name: str, description: str, unit: str, 
         })
         idx = m.gauges.len() - 1
     }
-    let clean = normalize_attrs_for(signal_metric(), attrs, max_attrs_per_set(), m.allowed_keys)
+    let clean = normalize_metric_ingest(attrs, max_attrs_per_set(), m.allowed_keys)
     let key = attrs_key(clean.attrs)
     let target = m.gauges[idx].points.len()
     let overflow_at = m.gauges[idx].points.len()
@@ -436,18 +500,18 @@ pub fn Meter.record_gauge(mut m: Meter, name: str, description: str, unit: str, 
         j = j + 1
     }
     if target >= m.gauges[idx].points.len() {
-        if m.gauges[idx].points.len() + 1 >= m.cardinality_limit
+        if m.gauges[idx].points.len() + 1 >= clamped_cardinality_limit(m)
             && overflow_at >= m.gauges[idx].points.len() {
             if m.total_points() >= clamped_total_point_limit(m) {
                 m.dropped_recordings = m.dropped_recordings + 1
                 return false
             }
-            let oclean = normalize_attrs_for(signal_metric(), overflow_attrs(), max_attrs_per_set(), m.allowed_keys)
+            let oclean = NormalizedAttrs { attrs: overflow_attrs(), dropped: 0 }
             m.gauges[idx].points.push(new_point(oclean, value, time_ns))
             m.overflow_recordings = m.overflow_recordings + 1
             return true
         }
-        if m.gauges[idx].points.len() >= m.cardinality_limit {
+        if m.gauges[idx].points.len() >= clamped_cardinality_limit(m) {
             target = overflow_at
             m.overflow_recordings = m.overflow_recordings + 1
         } else if m.total_points() >= clamped_total_point_limit(m) {
@@ -469,6 +533,7 @@ pub fn Meter.record_gauge(mut m: Meter, name: str, description: str, unit: str, 
 }
 
 pub fn Meter.gauge_value(m: Meter, name: str, attrs: Vec<Attr>) -> Option<f64> {
+    // Lookup (not ingest): the genuine overflow point stays queryable by its reserved attribute.
     let key = attrs_key(normalize_attrs_for(signal_metric(), attrs, max_attrs_per_set(), m.allowed_keys).attrs)
     for g in m.gauges {
         if g.name == name {
@@ -504,7 +569,7 @@ pub fn Meter.record_histogram_ctx(mut m: Meter, name: str, description: str, uni
         i = i + 1
     }
     if idx >= m.histograms.len() {
-        if m.total_instruments() >= m.max_instruments {
+        if m.total_instruments() >= clamped_max_instruments(m) {
             m.dropped_instruments = m.dropped_instruments + 1
             return false
         }
@@ -524,7 +589,7 @@ pub fn Meter.record_histogram_ctx(mut m: Meter, name: str, description: str, uni
         if value <= m.histograms[idx].bounds[bi] { bucket = bi; break }
         bi = bi + 1
     }
-    let clean = normalize_attrs_for(signal_metric(), attrs, max_attrs_per_set(), m.allowed_keys)
+    let clean = normalize_metric_ingest(attrs, max_attrs_per_set(), m.allowed_keys)
     let key = attrs_key(clean.attrs)
     let target = m.histograms[idx].points.len()
     let overflow_at = m.histograms[idx].points.len()
@@ -537,18 +602,18 @@ pub fn Meter.record_histogram_ctx(mut m: Meter, name: str, description: str, uni
         j = j + 1
     }
     if target >= m.histograms[idx].points.len() {
-        let use_overflow = m.histograms[idx].points.len() + 1 >= m.cardinality_limit
+        let use_overflow = m.histograms[idx].points.len() + 1 >= clamped_cardinality_limit(m)
         if use_overflow && overflow_at >= m.histograms[idx].points.len() {
             if m.total_points() >= clamped_total_point_limit(m) {
                 m.dropped_recordings = m.dropped_recordings + 1
                 return false
             }
-            let oclean = normalize_attrs_for(signal_metric(), overflow_attrs(), max_attrs_per_set(), m.allowed_keys)
+            let oclean = NormalizedAttrs { attrs: overflow_attrs(), dropped: 0 }
             m.histograms[idx].points.push(new_hist_point(
                 oclean, m.histograms[idx].bounds.len(), time_ns))
             target = m.histograms[idx].points.len() - 1
             m.overflow_recordings = m.overflow_recordings + 1
-        } else if m.histograms[idx].points.len() >= m.cardinality_limit {
+        } else if m.histograms[idx].points.len() >= clamped_cardinality_limit(m) {
             target = overflow_at
             m.overflow_recordings = m.overflow_recordings + 1
         } else if m.total_points() >= clamped_total_point_limit(m) {
@@ -613,6 +678,7 @@ fn new_hist_point(clean: NormalizedAttrs, bounds_len: u64, time_ns: u64) -> Hist
 }
 
 pub fn Meter.histogram_point(m: Meter, name: str, attrs: Vec<Attr>) -> Option<HistPoint> {
+    // Lookup (not ingest): the genuine overflow point stays queryable by its reserved attribute.
     let key = attrs_key(normalize_attrs_for(signal_metric(), attrs, max_attrs_per_set(), m.allowed_keys).attrs)
     for h in m.histograms {
         if h.name == name {

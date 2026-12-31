@@ -997,6 +997,11 @@ fn opaque_path_segment_end(lower: str, orig: str, slash: u64) -> u64 {
     let seen_letter = false
     let pending_digit = false
     let internal_digit = false
+    let pure_letter = true
+    let case_transitions: u64 = 0
+    let vowel_count: u64 = 0
+    let prev_upper = false
+    let prev_lower = false
     let ci = start
     loop {
         if ci >= core_end { break }
@@ -1012,6 +1017,19 @@ fn opaque_path_segment_end(lower: str, orig: str, slash: u64) -> u64 {
         }
         if b >= 97 && b <= 122 { has_lower = true }
         if b >= 65 && b <= 90 { has_upper = true }
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90)) {
+            pure_letter = false
+        }
+        if (prev_upper && b >= 97 && b <= 122)
+            || (prev_lower && b >= 65 && b <= 90) {
+            case_transitions = case_transitions + 1
+        }
+        prev_upper = b >= 65 && b <= 90
+        prev_lower = b >= 97 && b <= 122
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lb == 97 || lb == 101 || lb == 105 || lb == 111 || lb == 117 {
+            vowel_count = vowel_count + 1
+        }
         if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)
             || (b >= 65 && b <= 70) || b == 45) { all_hex = false }
         if !(is_alnum_byte(b) || b == 45 || b == 95 || b == 126
@@ -1030,13 +1048,29 @@ fn opaque_path_segment_end(lower: str, orig: str, slash: u64) -> u64 {
     // /files/a1b2c3d4. A digit must sit between letters (so slugs
     // with a trailing year/number — post123, john2026, oauth2,
     // sha256 — survive), and version segments (v2beta1) are exempt.
-    // Pure-letter short segments stay: they are indistinguishable
-    // from route slugs.
     let version_like = core_len >= 2
         && (orig.byte(start) == 118 || orig.byte(start) == 86)
         && orig.byte(start + 1) >= 48 && orig.byte(start + 1) <= 57
     if core_len >= 6 && internal_digit && !version_like
         && ((has_lower && has_upper) || digit_count >= 2) {
+        return core_end
+    }
+    // Pure-letter token (differential r4): a digit-free code such as
+    // /u/AbCdEfGhIjKlMn or /s/xkqzpwvbnmrt carried no digit for the
+    // r3 rule to anchor on. Random-looking pure-letter segments are
+    // redacted — many case transitions (CamelCase route words have
+    // at most ~2: HelloWorld, GettingStarted), a consonant-heavy
+    // run with almost no vowels, or a long all-uppercase run
+    // (acronym route segments are short). Ordinary slugs survive:
+    // /blog/announcement, /docs/configuration, /users/JohnSmith.
+    if pure_letter && core_len >= 8 && has_lower && has_upper
+        && case_transitions >= 4 {
+        return core_end
+    }
+    if pure_letter && core_len >= 10 && vowel_count * 5 <= core_len {
+        return core_end
+    }
+    if pure_letter && core_len >= 12 && has_upper && !has_lower {
         return core_end
     }
     0
@@ -1595,6 +1629,20 @@ pub fn dedup_attrs(attrs: Vec<Attr>) -> Vec<Attr> {
 // Per-signal ingest normalisation: same shape as normalize_attrs, but
 // values pass the signal allowlist (built-in + caller entries).
 pub fn normalize_attrs_for(signal: u64, attrs: Vec<Attr>, cap: u64, caller_entries: Vec<str>) -> NormalizedAttrs {
+    normalize_attrs_impl(signal, attrs, cap, caller_entries, false)
+}
+
+// Metric-ingest form: otel.metric.overflow is reserved for the SDK's
+// own overflow point (differential r4). A caller-supplied copy is
+// dropped (counted) so it cannot pre-create/spoof the overflow
+// series or merge genuine overflow into a user point. Export keeps
+// using normalize_attrs_for, so the genuine overflow point's
+// attribute still renders.
+fn normalize_metric_ingest(attrs: Vec<Attr>, cap: u64, caller_entries: Vec<str>) -> NormalizedAttrs {
+    normalize_attrs_impl(signal_metric(), attrs, cap, caller_entries, true)
+}
+
+fn normalize_attrs_impl(signal: u64, attrs: Vec<Attr>, cap: u64, caller_entries: Vec<str>, metric_ingest: bool) -> NormalizedAttrs {
     let out = Vec.new<Attr>()
     let dropped: u64 = 0
     let examined: u64 = 0
@@ -1608,6 +1656,11 @@ pub fn normalize_attrs_for(signal: u64, attrs: Vec<Attr>, cap: u64, caller_entri
         // (counted) instead of redacted in place.
         if signal == signal_metric()
             && !attr_key_allowed(signal, a.key, caller_entries) {
+            dropped = dropped + 1
+            continue
+        }
+        if metric_ingest
+            && ascii_lower(a.key) == "otel.metric.overflow" {
             dropped = dropped + 1
             continue
         }
