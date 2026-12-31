@@ -37,6 +37,23 @@ No release tag exists yet for this package (local development version 0.1.0), so
 Dep { name: "bloodstack_otel", source: .Path { path: "../bloodstack-otel" }, caps: [] }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-otel` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-otel"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-otel/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 ## Traces
 
 ```blood
@@ -147,8 +164,13 @@ where a severe record evicts the least severe buffered one instead
 of losing to it, dropped/filtered/invalid counters, and automatic
 trace/span correlation from the span context. Reserved attribute
 keys (`body`, `severity`, `trace_id`, … — including separator
-variants like `severity-number` / `trace.id`) cannot forge
-`log_json` fields. `parse_severity` accepts names and numeric
+variants like `severity-number` / `trace.id` / `severity/number`
+and canonical aliases `level`/`msg`/`timestamp`/`severityText`)
+cannot forge `log_json` fields, even when an allowlist entry
+matches them. JSON string escaping also `\u`-escapes `<`, `>`,
+`&`, DEL, and U+2028/U+2029, so a log body cannot break out of
+an HTML/inline-script embedding or split a one-line record in
+JS pipelines. `parse_severity` accepts names and numeric
 1–24 (leading zeros allowed), after encoding normalisation
 (fullwidth/zero-width spellings parse as the same severity).
 Out-of-range severities are never clamped into a forged
@@ -298,7 +320,7 @@ production IDs need `from_os_entropy`/`from_entropy_bytes`.
 
 ```bash
 blood check
-blood test --release    # 56 tests
+blood test --release    # 66 tests
 cd examples && blood run     # demo: headers + traces/metrics/logs payloads
 ```
 

@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- Differential-review hardening round 5 (logging/injection):
+  reserved `log_json` keys now strip every non-alphanumeric
+  (slash variants such as `severity/number`, `/body`, `trace/id`
+  reached `log_json` before, carrying forged values whenever a
+  caller allowlist prefix/exact entry matched them) and include
+  canonical aliases other pipelines map onto the same fields
+  (`level`, `msg`, `message`, `timestamp`, `severityText`,
+  `timeUnixNano`, `flags`, `attributes`, `resource`, `scope`);
+  JSON string escaping `\u`-escapes `<`, `>`, `&`, DEL, and
+  U+2028/U+2029 so log bodies cannot break out of HTML/inline-
+  script embeddings (`</script>`) or split one-line records in
+  JS pipelines; the credential scan and sensitive-key check now
+  cover `client_assertion`, `connection_string`, `database_url`,
+  `redis_url`, `mongodb_uri`, `totp`, `mfa_code`,
+  `recovery_code`, `backup_code`, `license_key`, `ssh_key`,
+  `service_account_key`, and bare `dsn`/`jwt` keys; bare
+  GitLab/npm/Hugging Face/Shopify/PyPI/DigitalOcean/Square token
+  shapes (`glpat-`, `npm_`, `hf_`, `shpat_`, …) are redacted;
+  small-form punctuation (`﹦`, `﹕`, …) folds to ASCII so it
+  cannot hide a credential separator. Breaking: `level`/`msg`/
+  `message`/`timestamp`-style attributes no longer appear in
+  `log_json` (OTLP attributes unaffected); JSON payloads escape
+  `<>&` (collectors decode identical text); the newly-sensitive
+  keys can no longer be allowlisted.
+
+- Audit fixes: `sanitize_text` PEM-head scan no longer slices
+  at a fixed 64-byte offset that can fall inside a multibyte
+  character (runtime trap); baggage allowlist dedup is
+  exact-spelling (allowing `tenant` no longer swallows a
+  later explicit `Tenant` allow) and forwarded entries dedup
+  last-wins case-insensitively before the exact allowlist
+  match, matching parse/format/get; CI workflow pinned
+  (checkout by SHA, installer by SHA-256, `ubuntu-24.04`);
+  `SHA256SUMS` regenerated over the full tree and no longer
+  lists `.github/workflows/ci.yml`, which the snapshot push
+  path cannot update, so the sums verify on the pushed tree.
+
 - Differential-review hardening round 4 (residual surfaces):
   pure-letter path tokens are redacted (mixed-case-transition,
   consonant-heavy, and long all-uppercase segments such as

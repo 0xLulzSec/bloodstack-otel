@@ -5,6 +5,6 @@ Package {
     entry: "bloodstack_otel.main"
     caps: [.Stdio, .Random]
     deps: [
-        Dep { name: "bloodstack_otel", source: .Path { path: ".." }, caps: [.Random] }
+        Dep { name: "bloodstack_otel", source: .Path { path: ".." }, caps: [] }
     ]
 }

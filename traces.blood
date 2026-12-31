@@ -107,6 +107,13 @@ pub fn find_attr_ci(attrs: Vec<Attr>, key: str) -> Option<Attr> {
 // ---------- JSON primitives (shared by export + log formatting) ----------
 
 pub fn json_escape(s: str) -> str {
+    // Beyond the JSON-required escapes (differential r5): < > & are
+    // \u-escaped so a log body/attribute containing "</script>"
+    // cannot break out when a payload or log_json line is embedded
+    // in an HTML page or inline script (log-viewer XSS), DEL is
+    // escaped, and U+2028/U+2029 (JS line separators) cannot split
+    // a one-line log record in JS-based pipelines. All are still
+    // plain JSON string escapes; collectors decode the same text.
     let buf = std.bytes.Bytes.new()
     let hexd = "0123456789abcdef"
     let i: u64 = 0
@@ -120,7 +127,16 @@ pub fn json_escape(s: str) -> str {
         else if b == 9 { buf.push_str("\\t") }
         else if b == 8 { buf.push_str("\\b") }
         else if b == 12 { buf.push_str("\\f") }
-        else if b < 32 {
+        else if b == 60 { buf.push_str("\\u003c") }
+        else if b == 62 { buf.push_str("\\u003e") }
+        else if b == 38 { buf.push_str("\\u0026") }
+        else if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128
+            && (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            if s.byte(i + 2) == 168 { buf.push_str("\\u2028") }
+            else { buf.push_str("\\u2029") }
+            i = i + 2
+        }
+        else if b < 32 || b == 127 {
             buf.push_str("\\u00")
             buf.push_byte(hexd.byte((b >> 4).to_u64()))
             buf.push_byte(hexd.byte((b & 15).to_u64()))

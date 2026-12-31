@@ -85,6 +85,7 @@ fn sensitive_segment(seg: str) -> bool {
         || seg == "session" || seg == "email" || seg == "phone"
         || seg == "ssn" || seg == "bearer" || seg == "private"
         || seg == "otp" || seg == "cvv" || seg == "cvc" || seg == "pin"
+        || seg == "dsn" || seg == "jwt" || seg == "totp"
         || seg == "passcode"
         || seg == "iban" || seg == "passport"
         // Non-English credential words (Latin script; non-Latin keys
@@ -134,6 +135,14 @@ pub fn is_sensitive_key(key: str) -> bool {
     compounds.push("motdepasse"); compounds.push("passwort")
     compounds.push("kennwort"); compounds.push("wachtwoord")
     compounds.push("contrasena"); compounds.push("adgangskode")
+    // Differential r5: OAuth/connection/MFA credential compounds
+    // that carried no already-sensitive segment.
+    compounds.push("clientassertion"); compounds.push("connectionstring")
+    compounds.push("databaseurl"); compounds.push("redisurl")
+    compounds.push("mongodburi"); compounds.push("mfacode")
+    compounds.push("recoverycode"); compounds.push("backupcode")
+    compounds.push("licensekey"); compounds.push("sshkey")
+    compounds.push("serviceaccountkey")
     for c in compounds {
         if contains_sub(flat, c) { return true }
     }
@@ -453,6 +462,13 @@ fn secret_keyword_len(lower: str, orig: str, at: u64) -> u64 {
     // multiword non-English forms win over their last word.
     let words = Vec.new<str>()
     words.push("authorization"); words.push("access_token")
+    words.push("client_assertion"); words.push("client-assertion")
+    words.push("connection_string"); words.push("connection-string")
+    words.push("database_url"); words.push("database-url")
+    words.push("redis_url"); words.push("mongodb_uri")
+    words.push("recovery_code"); words.push("backup_code")
+    words.push("mfa_code"); words.push("license_key")
+    words.push("ssh_key"); words.push("totp")
     words.push("refresh_token"); words.push("private_key")
     words.push("private-key"); words.push("client_secret")
     words.push("client-secret"); words.push("credentials")
@@ -528,6 +544,11 @@ fn known_token_end(lower: str, orig: str, at: u64) -> u64 {
     prefixes.push("sk_live_"); prefixes.push("rk_live_"); prefixes.push("whsec_")
     prefixes.push("xoxb-"); prefixes.push("xoxp-"); prefixes.push("xoxa-")
     prefixes.push("xoxr-"); prefixes.push("xoxs-"); prefixes.push("sk-")
+    // Differential r5: GitLab/npm/Hugging Face/Shopify/PyPI/
+    // DigitalOcean/Square token shapes leaked bare before.
+    prefixes.push("glpat-"); prefixes.push("npm_"); prefixes.push("hf_")
+    prefixes.push("shpat_"); prefixes.push("pypi-"); prefixes.push("dop_v1_")
+    prefixes.push("sq0atp-"); prefixes.push("sq0csp-")
     for p in prefixes {
         if match_at(lower, at, p) {
             let j = at + p.len()
@@ -842,7 +863,23 @@ fn normalize_unicode_text(s: str) -> str {
             n = n + 1
             continue
         }
-        if cp >= 65281 && cp <= 65374 {
+        if cp == 65106 || cp == 65108 || cp == 65109 || cp == 65119
+            || cp == 65120 || cp == 65123 || cp == 65126 || cp == 65128
+            || cp == 65130 || cp == 65131 {
+            // Small-form punctuation (differential r5): ﹒﹔﹕﹟﹠﹣﹦﹨﹪﹫
+            // fold to . ; : # & - = \ % @ so "password﹦…" cannot
+            // evade the separator the credential scan anchors on.
+            let folded: u64 = if cp == 65106 { 46 }
+                else if cp == 65108 { 59 }
+                else if cp == 65109 { 58 }
+                else if cp == 65119 { 35 }
+                else if cp == 65120 { 38 }
+                else if cp == 65123 { 45 }
+                else if cp == 65126 { 61 }
+                else if cp == 65128 { 92 }
+                else if cp == 65130 { 37 } else { 64 }
+            buf.push_byte(folded.to_u8())
+        } else if cp >= 65281 && cp <= 65374 {
             buf.push_byte((cp - 65248).to_u8())
         } else if cp == 12288 {
             buf.push_byte(32)
@@ -1148,7 +1185,19 @@ pub fn sanitize_text(s: str) -> str {
         // end of input when the block is unterminated — fail closed).
         if prev_ok && match_at(lower, i, "-----begin") {
             let head_end = if i + 64 < input.len() { i + 64 } else { input.len() }
-            if contains_sub(lower[i..head_end], "private key") {
+            // Byte search, never lower[i..head_end]: i+64 can
+            // fall inside a multibyte character and trap.
+            let pem_head = false
+            let hj = i
+            loop {
+                if hj + 11 > head_end { break }
+                if match_at(lower, hj, "private key") {
+                    pem_head = true
+                    break
+                }
+                hj = hj + 1
+            }
+            if pem_head {
                 let j = i + 10
                 let end_at: u64 = input.len()
                 loop {

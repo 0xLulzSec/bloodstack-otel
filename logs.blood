@@ -236,22 +236,39 @@ pub fn Logger.requeue(mut l: Logger, records: Vec<LogRecord>) -> u64 {
 }
 
 fn is_reserved_log_key(key: str) -> bool {
-    // Separator variants count too (differential r4): a downstream
+    // Separator variants count too (differential r4/r5): a downstream
     // pipeline that normalises "severity-number" / "trace.id" /
-    // "timestampNs" onto the canonical fields must not find a
-    // second, attacker-chosen value waiting there.
+    // "severity/number" / "timestampNs" onto the canonical fields
+    // must not find a second, attacker-chosen value waiting there.
+    // Every non-alphanumeric is stripped, not just _ - . : "/" is a
+    // valid attribute-key character, so "severity/number" and
+    // "/body" reached log_json before r5 (and carried a forged
+    // value whenever a caller allowlist prefix/exact entry matched
+    // them). Canonical aliases other pipelines map onto the same
+    // fields (level/msg/message/timestamp/severityText/
+    // timeUnixNano/flags/attributes/resource/scope) are reserved
+    // too. This only drops the key from log_json; OTLP attributes
+    // are unaffected.
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         if i >= key.len() { break }
         let b = key.byte(i)
-        if b != 95 && b != 45 && b != 46 { buf.push_byte(b) }
+        if is_alnum_byte(b) { buf.push_byte(b) }
         i = i + 1
     }
     let k = ascii_lower(buf.to_str() ?? key.clone())
-    k == "timestampns" || k == "severity" || k == "severitynumber"
-        || k == "body" || k == "traceid" || k == "spanid"
-        || k == "proto" || k == "constructor" || k == "prototype"
+    k == "timestampns" || k == "timestamp" || k == "timens"
+        || k == "timeunixnano" || k == "observedns"
+        || k == "observedtimeunixnano" || k == "severity"
+        || k == "severitynumber" || k == "severitytext"
+        || k == "level" || k == "lvl" || k == "body" || k == "msg"
+        || k == "message" || k == "traceid" || k == "spanid"
+        || k == "flags" || k == "attributes" || k == "resource"
+        || k == "scope" || k == "droppedattributescount"
+        || k == "droppedattrs" || k == "proto"
+        || k == "constructor" || k == "prototype"
+        || k == "constructorprototype"
 }
 
 // One-line structured JSON for stdout/file log pipelines, with trace

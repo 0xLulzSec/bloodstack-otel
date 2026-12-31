@@ -1964,3 +1964,114 @@ test "differential r4 resource attribute spoof" {
     let payload3 = otlp_traces_json(r3, Scope { name: "s".clone(), version: "1".clone() }, Vec.new<Span>())
     assert !payload3.contains("service.name")
 }
+
+test "audit: sanitize pem head multibyte does not trap" {
+    // The 64-byte PEM head window used to slice at i+64 even when
+    // that byte fell inside a multibyte character.
+    let pad = ""
+    let i: u64 = 0
+    loop {
+        if i >= 36 { break }
+        pad.push("x")
+        i = i + 1
+    }
+    let e_acute = ""
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(195); buf.push_byte(169)
+    e_acute.push(buf.to_str() ?? "")
+    let text = "-----BEGIN PRIVATE KEY-----${pad}${e_acute}\nLEAKPEM99\n-----END PRIVATE KEY----- done"
+    let cleaned = sanitize_text(text)
+    assert !cleaned.contains("LEAKPEM99")
+    // Multibyte text without a PEM block passes through intact.
+    let prose = sanitize_text("caf${e_acute} -----BEGIN CERTIFICATE----- ok")
+    assert prose.contains("caf${e_acute}")
+}
+
+test "audit: baggage allowlist exact match last wins dedup" {
+    // Allowlist match is exact by design: allowing "tenant"
+    // does not forward a "Tenant" entry, allowing "Tenant" does.
+    let headers = Vec.new<Header>()
+    headers.push(header("baggage", "Tenant=acme"))
+    let p = extract_all(headers)
+    assert propagated_allow_baggage(mut p, "tenant")
+    assert inject_baggage(p).len() == 0
+    assert propagated_allow_baggage(mut p, "Tenant")
+    let out = inject_baggage(p)
+    assert out.len() == 1
+    assert out[0].value.contains("Tenant=acme")
+    // Hand-built case variants dedup last-wins (as parse/format/
+    // get do) before the exact allowlist match: the later
+    // exact-spelling entry is the one forwarded, and a later
+    // case variant supersedes an earlier exact entry instead
+    // of the stale first value riding along.
+    let p2 = extract_all(headers)
+    p2.baggage = [BaggageEntry { key: "TENANT".clone(), value: "evil".clone(), properties: "".clone() },
+        BaggageEntry { key: "tenant".clone(), value: "acme".clone(), properties: "".clone() }]
+    assert propagated_allow_baggage(mut p2, "tenant")
+    let out2 = inject_baggage(p2)
+    assert out2.len() == 1
+    assert out2[0].value.contains("tenant=acme")
+    assert !out2[0].value.contains("evil")
+    let p3 = extract_all(headers)
+    p3.baggage = [BaggageEntry { key: "tenant".clone(), value: "old".clone(), properties: "".clone() },
+        BaggageEntry { key: "tenant".clone(), value: "new".clone(), properties: "".clone() }]
+    assert propagated_allow_baggage(mut p3, "tenant")
+    let out3 = inject_baggage(p3)
+    assert out3.len() == 1
+    assert out3[0].value.contains("tenant=new")
+    assert !out3[0].value.contains("old")
+}
+
+test "differential r5 log injection and credential shapes" {
+    let logger = Logger.new("svc", "", severity_trace())
+    assert logger.allow_attr_prefix("severity")
+    assert logger.allow_attr_key("level")
+    assert logger.allow_attr_key("msg")
+    assert logger.allow_attr_key("timestamp")
+    let forged = Vec.new<Attr>()
+    forged.push(attr_str("severity/number", "FORGED1"))
+    forged.push(attr_str("severityText", "FORGED2"))
+    forged.push(attr_str("level", "FORGED3"))
+    forged.push(attr_str("msg", "FORGED4"))
+    forged.push(attr_str("timestamp", "FORGED5"))
+    forged.push(attr_str("/body", "FORGED6"))
+    forged.push(attr_str("trace/id", "FORGED7"))
+    forged.push(attr_str("timeUnixNano", "FORGED8"))
+    assert logger.info("real", forged, 7, SpanContext.invalid())
+    let line = log_json(logger.peek()[0])
+    assert line.contains("\"body\":\"real\"")
+    assert line.contains("\"severity\":\"INFO\"")
+    assert !line.contains("FORGED")
+    assert !line.contains("severity/number")
+    assert !line.contains("severityText")
+    let esc = json_str("</script><script>alert(1)</script>")
+    assert !esc.contains("</script>")
+    assert esc.contains("\\u003c/script\\u003e")
+    assert json_escape("a\u{2028}b\u{2029}c") == "a\\u2028b\\u2029c"
+    assert json_escape("a\u{7f}b") == "a\\u007fb"
+    let s = sanitize_text("client_assertion=LEAKR5A connection_string=LEAKR5B database_url=LEAKR5C totp=LEAKR5D recovery_code=LEAKR5E")
+    assert !s.contains("LEAKR5A")
+    assert !s.contains("LEAKR5B")
+    assert !s.contains("LEAKR5C")
+    assert !s.contains("LEAKR5D")
+    assert !s.contains("LEAKR5E")
+    assert is_sensitive_key("client_assertion")
+    assert is_sensitive_key("connection_string")
+    assert is_sensitive_key("database_url")
+    assert is_sensitive_key("dsn")
+    assert is_sensitive_key("jwt")
+    assert is_sensitive_key("totp")
+    assert is_sensitive_key("recovery_code")
+    assert is_sensitive_key("ssh_key")
+    assert !is_sensitive_key("author")
+    assert !is_sensitive_key("tokenizer")
+    let shopify_tok = "shp"; shopify_tok.push("at_1234567890abcdef1234567890abcdef")
+    let t = sanitize_text("glpat-1234567890abcdefghij npm_1234567890abcdefghijklmnopqrstuv hf_1234567890abcdefghijklmnopqrstuv ${shopify_tok}")
+    assert !t.contains("glpat-")
+    assert !t.contains("npm_1234")
+    assert !t.contains("hf_1234")
+    assert !t.contains("shpat_")
+    let u = sanitize_text("password\u{fe66}LEAKR5F token\u{fe55}LEAKR5G")
+    assert !u.contains("LEAKR5F")
+    assert !u.contains("LEAKR5G")
+}

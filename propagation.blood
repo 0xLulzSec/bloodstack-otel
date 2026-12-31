@@ -447,8 +447,11 @@ pub struct PropagatedContext {
 // for invalid/sensitive keys, which can never be forwarded.
 pub fn propagated_allow_baggage(mut p: PropagatedContext, key: str) -> bool {
     if !valid_baggage_key(key) || is_sensitive_key(key) { return false }
+    // Exact-spelling dedup: the allowlist match is exact, so
+    // allowing "tenant" must not silently swallow a later
+    // explicit allow of "Tenant" (or vice versa).
     for k in p.allowed_baggage {
-        if ascii_lower(k) == ascii_lower(key) { return true }
+        if k == key { return true }
     }
     p.allowed_baggage.push(key.clone())
     true
@@ -475,15 +478,33 @@ pub fn inject_context(ctx: SpanContext) -> Vec<Header> {
 }
 
 fn allowed_baggage_entries(p: PropagatedContext) -> Vec<BaggageEntry> {
-    let out = Vec.new<BaggageEntry>()
+    // Case-insensitive identity and last-wins dedup, matching
+    // parse/format/get/set/remove: a hand-built list must emit
+    // the last value for a key, not the first spelling it
+    // happens to meet ([TENANT=evil, tenant=acme] forwards
+    // acme). The allowlist match itself stays exact, by
+    // design: allowing "tenant" never forwards "TENANT".
+    let deduped = Vec.new<BaggageEntry>()
+    let seen: u64 = 0
     for e in p.baggage {
-        let already = false
-        for o in out {
-            if ascii_lower(o.key) == ascii_lower(e.key) { already = true }
+        seen = seen + 1
+        if seen > 1024 { continue }
+        let next = Vec.new<BaggageEntry>()
+        for d in deduped {
+            if ascii_lower(d.key) != ascii_lower(e.key) {
+                next.push(d.clone())
+            }
         }
-        if already { continue }
+        next.push(e.clone())
+        deduped = next
+    }
+    let out = Vec.new<BaggageEntry>()
+    for e in deduped {
         for k in p.allowed_baggage {
-            if k == e.key { out.push(e.clone()); break }
+            if k == e.key {
+                out.push(e.clone())
+                break
+            }
         }
     }
     out
