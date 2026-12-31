@@ -2,9 +2,16 @@ namespace bloodstack_otel
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let t0: u64 = 1700000000000000000
-    // DEMO ONLY: seed 42 is predictable. Production must seed from
-    // OS entropy per process (Tracer.new_checked refuses seed 0).
-    let tracer = Tracer.new("checkout", "1.2.0", 42, 1000)
+    // Production ID entropy: 256-bit ChaCha key from OS entropy via
+    // std.sys.Random, fail-closed (None if entropy is unavailable).
+    let maybe_tracer = provide { std.sys.Random.Live } {
+        Tracer.from_os_entropy("checkout", "1.2.0", 1000)
+    }
+    if maybe_tracer is .None {
+        std.sys.Stdio.eprintln("OS entropy unavailable; refusing predictable IDs")
+        return
+    }
+    let tracer = maybe_tracer ?? Tracer.new("checkout", "1.2.0", 42, 1000)
     let root = tracer.start_root("POST /checkout", kind_server(), t0)
     root.set_str("http.request.method", "POST")
     root.set_int("http.response.status_code", 200)

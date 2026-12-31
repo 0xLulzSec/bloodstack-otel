@@ -139,6 +139,11 @@ test "extract and inject all" {
 
 test "span lifecycle attrs events status" {
     let tracer = Tracer.new("svc", "1.0", 7, 1000)
+    // custom keys need an explicit allowlist entry per signal
+    assert tracer.allow_attr_key("k")
+    assert tracer.allow_attr_key("n")
+    assert tracer.allow_attr_key("f")
+    assert tracer.allow_attr_key("b")
     let span = tracer.start_root("op", kind_server(), 1000)
     assert span.context.is_valid()
     assert span.context.sampled
@@ -209,6 +214,7 @@ test "sampler zero drops roots" {
 
 test "span attr limit counts drops" {
     let tracer = Tracer.new("svc", "", 5, 1000)
+    assert tracer.allow_attr_prefix("k")
     let span = tracer.start_root("op", kind_internal(), 0)
     let i: u64 = 0
     loop {
@@ -318,6 +324,8 @@ test "logs severity filter and correlation" {
 
 test "otlp traces payload" {
     let tracer = Tracer.new("checkout", "1.2.0", 42, 1000)
+    assert tracer.allow_attr_key("cache.hit")
+    assert tracer.allow_attr_key("score")
     let root = tracer.start_root("POST /checkout", kind_server(), 1000000000)
     root.set_str("http.request.method", "POST")
     root.set_int("http.response.status_code", 200)
@@ -343,7 +351,13 @@ test "otlp traces payload" {
 
 test "otlp metrics payload" {
     let meter = Meter.new("svc", "1.0")
-    let ctx = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? SpanContext.invalid()
+    // exemplar context is the local child span's, not the remote
+    // propagated parent (remote contexts are never exemplars, r3)
+    let ctx = SpanContext {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
     assert meter.add_ctx("requests", "d", "{request}", 3.0, route_attrs(), 100, ctx)
     assert meter.add_updown("queue.depth", "d", "{item}", 7.0, no_attrs(), 100)
     assert meter.record_gauge("temperature", "d", "Cel", 21.5, no_attrs(), 100)
@@ -394,8 +408,12 @@ test "endpoint and headers" {
 test "json escaping" {
     assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
     assert json_str("x") == "\"x\""
-    assert attr_json(attr_str("k", "v")) == "{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}"
-    assert attr_json(attr_int("k", 0 - 5)) == "{\"key\":\"k\",\"value\":{\"intValue\":\"-5\"}}"
+    // signal-agnostic attr_json only keeps the common allowlist
+    assert attr_json(attr_str("error.type", "v")) == "{\"key\":\"error.type\",\"value\":{\"stringValue\":\"v\"}}"
+    assert attr_json(attr_str("k", "v")).contains("[REDACTED]")
+    let allow = Vec.new<str>()
+    allow.push("k")
+    assert attr_json_for(signal_trace(), attr_int("k", 0 - 5), allow) == "{\"key\":\"k\",\"value\":{\"intValue\":\"-5\"}}"
 }
 
 test "resource attributes" {
@@ -529,6 +547,9 @@ test "finished buffer and cardinality caps" {
     // metric cardinality: limit 3 = 2 real points + overflow
     let meter = Meter.new("svc", "")
     meter.with_limits(3, 100)
+    // user.id is not on the metric allowlist by default (PII/high
+    // cardinality); this test opts in explicitly to exercise overflow
+    assert meter.allow_attr_key("user.id")
     let ids = Vec.new<str>()
     ids.push("alice"); ids.push("bob"); ids.push("carol"); ids.push("dave")
     for id in ids {
@@ -550,6 +571,7 @@ test "finished buffer and cardinality caps" {
     assert small.dropped_instruments == 1
     // event attribute cap with honest dropped count
     let t2 = Tracer.new("svc", "", 555555555, 1000)
+    assert t2.allow_attr_prefix("k")
     let span = t2.start_root("op", kind_internal(), 0)
     let many = Vec.new<Attr>()
     let j: u64 = 0
@@ -610,6 +632,9 @@ test "attrs key collision and duplicates" {
     b.push(attr_str("a", "1")); b.push(attr_str("b", "2"))
     assert attrs_key(a) != attrs_key(b)
     let meter = Meter.new("svc", "")
+    assert meter.allow_attr_key("a")
+    assert meter.allow_attr_key("b")
+    assert meter.allow_attr_key("x")
     assert meter.add("c", "d", "1", 1.0, a, 0)
     assert meter.add("c", "d", "1", 10.0, b, 0)
     assert (meter.counter_value("c", a) ?? 0.0) == 1.0
@@ -775,4 +800,904 @@ test "fatal evicts info from full log buffer" {
         if r.severity_number == severity_fatal() { found = true }
     }
     assert found
+}
+
+// ---------- allowlist / entropy / baggage counter (lane lanjutan) ----------
+
+test "allowlist per signal redacts unknown and cross signal keys" {
+    // unknown custom key: redacted on trace ingest and export
+    let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+    let span = tracer.start_root("op", kind_server(), 0)
+    span.set_str("custom.thing", "supersecret-custom")
+    span.set_str("service.name", "resource-only-value")
+    span.set_str("http.route", "/ok")
+    assert (find_attr(span.attrs, "custom.thing") ?? attr_str("", "")).s == "[REDACTED]"
+    assert (find_attr(span.attrs, "service.name") ?? attr_str("", "")).s == "[REDACTED]"
+    assert (find_attr(span.attrs, "http.route") ?? attr_str("", "")).s == "/ok"
+    assert tracer.finish(span, 10)
+    let json = tracer.export_json()
+    assert !json.contains("supersecret-custom")
+    assert !json.contains("resource-only-value")
+    // caller allowlist opts the custom key in for later spans
+    assert tracer.allow_attr_key("custom.thing")
+    let span2 = tracer.start_root("op", kind_server(), 20)
+    span2.set_str("custom.thing", "now-visible")
+    assert (find_attr(span2.attrs, "custom.thing") ?? attr_str("", "")).s == "now-visible"
+    // sensitive keys can never be allowlisted, exact or by prefix
+    assert !tracer.allow_attr_key("authorization")
+    assert !tracer.allow_attr_key("user.email")
+    assert tracer.allow_attr_prefix("user.")
+    let span3 = tracer.start_root("op", kind_server(), 30)
+    span3.set_str("user.email", "alice@example.com")
+    span3.set_str("user.tier", "gold")
+    assert (find_attr(span3.attrs, "user.email") ?? attr_str("", "")).s == "[REDACTED]"
+    assert (find_attr(span3.attrs, "user.tier") ?? attr_str("", "")).s == "gold"
+    // hand-built Attr literal cannot bypass export allowlist
+    let raw = Vec.new<Attr>()
+    raw.push(Attr { key: "custom.thing", kind: 0, s: "supersecret-raw", i: 0, f: 0.0, b: false })
+    assert !attrs_json(raw).contains("supersecret-raw")
+    assert !attrs_json_for(signal_trace(), raw, Vec.new<str>()).contains("supersecret-raw")
+    // metric: db.system allowed, custom + trace-only exception.type not
+    let meter = Meter.new("svc", "")
+    let ma = Vec.new<Attr>()
+    ma.push(attr_str("db.system", "postgresql"))
+    ma.push(attr_str("custom.thing", "supersecret-metric"))
+    assert meter.add("db.requests", "d", "{request}", 1.0, ma, 0)
+    let mjson = otlp_metrics_json(meter)
+    assert mjson.contains("postgresql")
+    assert !mjson.contains("supersecret-metric")
+    // non-allowlisted metric values collapse into one series identity
+    let collapse = Meter.new("svc", "")
+    let c1 = Vec.new<Attr>()
+    c1.push(attr_str("tenant", "alice"))
+    let c2 = Vec.new<Attr>()
+    c2.push(attr_str("tenant", "bob"))
+    assert collapse.add("req", "d", "{request}", 1.0, c1, 0)
+    assert collapse.add("req", "d", "{request}", 1.0, c2, 0)
+    assert collapse.counters[0].points.len() == 1
+    assert !otlp_metrics_json(collapse).contains("alice")
+    // log: db.system is not a log key; http.route is
+    let logger = Logger.new("svc", "", severity_trace())
+    let la = Vec.new<Attr>()
+    la.push(attr_str("db.system", "supersecret-log"))
+    la.push(attr_str("http.route", "/pay"))
+    assert logger.info("hi", la, 0, SpanContext.invalid())
+    let line = log_json(logger.peek()[0])
+    assert !line.contains("supersecret-log")
+    assert line.contains("/pay")
+    // resource: http.route is not a resource key; custom needs opt-in
+    let r = Resource.new("api", "1.0")
+    r.with_attr(attr_str("http.route", "supersecret-resource"))
+    assert (find_attr(r.attrs, "http.route") ?? attr_str("", "")).s == "[REDACTED]"
+    assert r.allow_attr_key("custom.thing")
+    r.with_attr(attr_str("custom.thing", "visible"))
+    assert (find_attr(r.attrs, "custom.thing") ?? attr_str("", "")).s == "visible"
+    // built-in membership is per signal
+    assert allowlisted_attr_key(signal_trace(), "db.system")
+    assert !allowlisted_attr_key(signal_log(), "db.system")
+    assert allowlisted_attr_key(signal_resource(), "service.name")
+    assert !allowlisted_attr_key(signal_trace(), "service.name")
+    assert allowlisted_attr_key(signal_metric(), "otel.metric.overflow")
+}
+
+test "chacha20 id generator and entropy constructors" {
+    // RFC 8439 A.1 vector #1: zero key/nonce/counter keystream starts
+    // 76 b8 e0 ad a0 f1 3d 90 (little-endian u64 word below)
+    let zero_key = Vec.new<u32>()
+    let zi: u64 = 0
+    loop {
+        if zi >= 8 { break }
+        zero_key.push(0)
+        zi = zi + 1
+    }
+    let zero_nonce = Vec.new<u32>()
+    zero_nonce.push(0); zero_nonce.push(0)
+    let block = chacha20_block(zero_key, zero_nonce, 0)
+    assert block[0] == 10393729187455219830
+    assert block.len() == 8
+    // weak seeds refused by checked constructors (not just zero)
+    assert IdGenerator.new_checked(42) is .None
+    assert IdGenerator.new_checked(4294967295) is .None
+    assert IdGenerator.new_checked(4294967296) is .Some(_)
+    assert Tracer.new_checked("svc", "", 42, 1000) is .None
+    // entropy bytes: fail-closed on short / zero / repeated input
+    assert IdGenerator.from_entropy_bytes(Vec.new<u8>()) is .None
+    let short = Vec.new<u8>()
+    let si: u64 = 0
+    loop {
+        if si >= 31 { break }
+        short.push((si + 1).to_u8())
+        si = si + 1
+    }
+    assert IdGenerator.from_entropy_bytes(short) is .None
+    let zeros = Vec.new<u8>()
+    let zi2: u64 = 0
+    loop {
+        if zi2 >= 40 { break }
+        zeros.push(0)
+        zi2 = zi2 + 1
+    }
+    assert IdGenerator.from_entropy_bytes(zeros) is .None
+    let repeated = Vec.new<u8>()
+    let ri: u64 = 0
+    loop {
+        if ri >= 40 { break }
+        repeated.push(7)
+        ri = ri + 1
+    }
+    assert IdGenerator.from_entropy_bytes(repeated) is .None
+    // valid 32-byte entropy: 256-bit, deterministic, valid IDs
+    let entropy = Vec.new<u8>()
+    let ei: u64 = 0
+    loop {
+        if ei >= 40 { break }
+        entropy.push(((ei * 137 + 41) ^ (ei * ei * 61 + ei * 7)).to_u8())
+        ei = ei + 1
+    }
+    let g1 = IdGenerator.from_entropy_bytes(entropy) ?? IdGenerator.new(0)
+    let g2 = IdGenerator.from_entropy_bytes(entropy) ?? IdGenerator.new(0)
+    assert g1.entropy_bits == 256
+    assert g1.next_trace_id() == g2.next_trace_id()
+    let other = Vec.new<u8>()
+    let oi: u64 = 0
+    loop {
+        if oi >= 40 { break }
+        other.push(((oi * 197 + 13) ^ (oi * oi * 29 + oi * 11)).to_u8())
+        oi = oi + 1
+    }
+    let g3 = IdGenerator.from_entropy_bytes(other) ?? IdGenerator.new(0)
+    assert g3.next_trace_id() != g1.next_trace_id()
+    assert IdGenerator.new(42).entropy_bits == 64
+    // tracer from entropy bytes, short input refused
+    assert Tracer.from_entropy_bytes("svc", "", short, 1000) is .None
+    let tracer = Tracer.from_entropy_bytes("svc", "", entropy, 1000) ?? Tracer.new("x", "", 1, 1000)
+    assert tracer.ids.entropy_bits == 256
+    assert tracer.start_root("op", kind_internal(), 0).context.is_valid()
+    // OS entropy through the caller-provided Random service
+    provide { std.sys.Random.Live } {
+        let live = IdGenerator.from_os_entropy() ?? IdGenerator.new(0)
+        assert live.entropy_bits == 256
+        let live2 = IdGenerator.from_os_entropy() ?? IdGenerator.new(0)
+        assert live.next_trace_id() != live2.next_trace_id()
+        let lt = Tracer.from_os_entropy("svc", "1.0", 1000) ?? Tracer.new("x", "", 1, 1000)
+        assert lt.ids.entropy_bits == 256
+        assert lt.start_root("op", kind_server(), 0).context.is_valid()
+    }
+}
+
+test "format baggage counted dropped" {
+    let entries = Vec.new<BaggageEntry>()
+    entries.push(BaggageEntry { key: "tenant", value: "old", properties: "" })
+    entries.push(BaggageEntry { key: "session", value: "supersecret", properties: "" })
+    entries.push(BaggageEntry { key: "a\r\nX-Evil: 1", value: "v", properties: "" })
+    entries.push(BaggageEntry { key: "tenant", value: "acme", properties: "" })
+    entries.push(BaggageEntry { key: "region", value: "eu", properties: "" })
+    let formatted = format_baggage_counted(entries)
+    // duplicate tenant superseded + sensitive + invalid = 3 dropped
+    assert formatted.dropped == 3
+    assert formatted.header == "tenant=acme,region=eu"
+    assert !formatted.header.contains("supersecret")
+    assert format_baggage(entries) == formatted.header
+    // empty input drops nothing
+    let empty = format_baggage_counted(Vec.new<BaggageEntry>())
+    assert empty.header == ""
+    assert empty.dropped == 0
+    // byte cap: oversized entries counted, header within cap
+    let many = Vec.new<BaggageEntry>()
+    let long_value = ""
+    let li: u64 = 0
+    loop {
+        if li >= 500 { break }
+        long_value.push("0123456789")
+        li = li + 1
+    }
+    let mi: u64 = 0
+    loop {
+        if mi >= 64 { break }
+        many.push(BaggageEntry { key: "k${mi}", value: long_value.clone(), properties: "" })
+        mi = mi + 1
+    }
+    let capped = format_baggage_counted(many)
+    assert capped.header.len() <= max_baggage_bytes()
+    assert capped.dropped > 0
+    // entry cap: 70 distinct small entries -> 6 dropped past 64
+    let small = Vec.new<BaggageEntry>()
+    let sj: u64 = 0
+    loop {
+        if sj >= 70 { break }
+        small.push(BaggageEntry { key: "s${sj}", value: "v", properties: "" })
+        sj = sj + 1
+    }
+    let entry_capped = format_baggage_counted(small)
+    assert entry_capped.dropped == 6
+    assert parse_baggage(entry_capped.header).len() == 64
+}
+
+test "format baggage input bound" {
+    let many = Vec.new<BaggageEntry>()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        many.push(BaggageEntry { key: "k${i}", value: "v", properties: "" })
+        i = i + 1
+    }
+    let formatted = format_baggage_counted(many)
+    assert formatted.header.len() <= max_baggage_bytes()
+    // 2000 in, 64 emitted, everything else counted dropped
+    assert formatted.dropped == 2000 - 64
+}
+
+// ---------- differential review: redaction / baggage / ID bypasses ----------
+
+test "differential redaction compound json tab and token shapes" {
+    let json = sanitize_text("{\"password\":\"LEAKJSON1\",\"client_secret\":\"LEAKJSON2\"}")
+    assert !json.contains("LEAKJSON1")
+    assert !json.contains("LEAKJSON2")
+    let compound = sanitize_text("my_password=LEAKC3 session_id=LEAKC4 auth_token=LEAKC5 passwordHash=LEAKC6 sessionId=LEAKC7 passphrase=LEAKC8")
+    assert !compound.contains("LEAKC3")
+    assert !compound.contains("LEAKC4")
+    assert !compound.contains("LEAKC5")
+    assert !compound.contains("LEAKC6")
+    assert !compound.contains("LEAKC7")
+    assert !compound.contains("LEAKC8")
+    let tabs = sanitize_text("password\t=\tLEAKT9 Bearer\tLEAKT10 Authorization:\tBearer LEAKT11")
+    assert !tabs.contains("LEAKT9")
+    assert !tabs.contains("LEAKT10")
+    assert !tabs.contains("LEAKT11")
+    let misc = sanitize_text("clone https://LEAKU12@host.example/x mail _alice@example.com enc password%3DLEAKU13")
+    assert !misc.contains("LEAKU12")
+    assert !misc.contains("alice@example.com")
+    assert !misc.contains("LEAKU13")
+    let tokens = sanitize_text("gh ghp_1234567890abcdefghijklmnopqrstuvwx stripe sk_live_1234567890abcdefghij aws AKIAIOSFODNN7EXAMPLE")
+    assert !tokens.contains("ghp_1234567890")
+    assert !tokens.contains("sk_live_1234567890")
+    assert !tokens.contains("AKIAIOSFODNN7EXAMPLE")
+    let pem = sanitize_text("-----BEGIN PRIVATE KEY-----\nLEAKPEM14\n-----END PRIVATE KEY----- done")
+    assert !pem.contains("LEAKPEM14")
+    assert pem.contains("done")
+    // prose / lookalike words are not credential assignments
+    let prose = sanitize_text("author=alice tokenizer=bert passwords are hashed")
+    assert prose.contains("alice")
+    assert prose.contains("bert")
+    assert prose.contains("passwords are hashed")
+    // sensitive-key shapes: camelCase, dotted, dashed, percent-encoded
+    assert is_sensitive_key("clientSecret")
+    assert is_sensitive_key("accessToken")
+    assert is_sensitive_key("sessionId")
+    assert is_sensitive_key("api.key")
+    assert is_sensitive_key("pass-word")
+    assert is_sensitive_key("private.key")
+    assert is_sensitive_key("pass%77ord")
+    assert is_sensitive_key("encryption_key")
+    assert is_sensitive_key("userEmail")
+    assert !is_sensitive_key("author")
+    assert !is_sensitive_key("tokenizer")
+    // no wildcard allowlist: otel./exception. prefixes alone grant nothing
+    assert !allowlisted_attr_key(signal_trace(), "otel.custom")
+    assert !allowlisted_attr_key(signal_trace(), "exception.custom")
+    assert allowlisted_attr_key(signal_trace(), "exception.message")
+    assert allowlisted_attr_key(signal_metric(), "otel.metric.overflow")
+    assert !allowlisted_attr_key(signal_trace(), "otel.metric.overflow")
+    // camelCase sensitive keys can never be allowlisted
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    assert !tracer.allow_attr_key("clientSecret")
+    // an exact entry ending in "." is not a prefix entry
+    assert tracer.allow_attr_key("app.")
+    let span = tracer.start_root("op", kind_server(), 0)
+    span.set_str("app.thing", "LEAKAPP15")
+    assert (find_attr(span.attrs, "app.thing") ?? attr_str("", "")).s == "[REDACTED]"
+    // hand-built Attr with an unknown kind cannot smuggle a raw string
+    let raw = Vec.new<Attr>()
+    raw.push(Attr { key: "http.route", kind: 99, s: "password=LEAKKIND16", i: 0, f: 0.0, b: false })
+    let exported = attrs_json_for(signal_trace(), raw, Vec.new<str>())
+    assert !exported.contains("LEAKKIND16")
+    assert exported.contains("[REDACTED]")
+    // oauth/jwt/dsn assignments and escaped quotes inside JSON values
+    let extra = sanitize_text("oauth=LEAKX17 jwt=LEAKX18 dsn=LEAKX19 {\"password\":\"a\\\"LEAKX20\"}")
+    assert !extra.contains("LEAKX17")
+    assert !extra.contains("LEAKX18")
+    assert !extra.contains("LEAKX19")
+    assert !extra.contains("LEAKX20")
+    assert is_sensitive_key("passcode")
+    // hand-built wildcard allowlist entry grants nothing
+    let wild = Vec.new<str>()
+    wild.push("*")
+    assert !attr_key_allowed(signal_trace(), "custom.thing", wild)
+}
+
+test "differential baggage sensitive shapes and value sanitisation" {
+    let entries = parse_baggage("clientSecret=LEAKB1,accessToken=LEAKB2,sessionId=LEAKB3,pass%77ord=LEAKB4,tenant=acme")
+    assert entries.len() == 1
+    assert (baggage_get(entries, "tenant") ?? "") == "acme"
+    assert baggage_set(entries, "clientSecret", "x").len() == 1
+    let headers = Vec.new<Header>()
+    headers.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    headers.push(header("baggage", "tenant=acme"))
+    let p = extract_all(headers)
+    assert !propagated_allow_baggage(mut p, "clientSecret")
+    // credential patterns inside an allowlisted value are still redacted
+    let valued = parse_baggage("tenant=password%3DLEAKB5")
+    assert !(baggage_get(valued, "tenant") ?? "").contains("LEAKB5")
+    let raw = Vec.new<BaggageEntry>()
+    raw.push(BaggageEntry { key: "tenant", value: "Bearer LEAKB6", properties: "note=password=LEAKB7" })
+    let formatted = format_baggage(raw)
+    assert !formatted.contains("LEAKB6")
+    assert !formatted.contains("LEAKB7")
+    let props = parse_baggage("tenant=acme;note=password=LEAKB8")
+    assert !props[0].properties.contains("LEAKB8")
+    // tracestate carrying PII is dropped, traceparent still extracted
+    let ts_headers = Vec.new<Header>()
+    ts_headers.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    ts_headers.push(header("tracestate", "vendor=alice@example.com"))
+    let ctx = extract_context(ts_headers) ?? SpanContext.invalid()
+    assert ctx.is_valid()
+    assert ctx.tracestate == ""
+    // oversized multibyte baggage does not split a UTF-8 sequence
+    let big = "kk="
+    let bi: u64 = 0
+    loop {
+        if bi >= 5000 { break }
+        big.push("é")
+        bi = bi + 1
+    }
+    assert parse_baggage(big).len() == 1
+    // duplicated allowlist entries do not duplicate the forwarded entry
+    let dup_allowed = Vec.new<str>()
+    dup_allowed.push("tenant"); dup_allowed.push("tenant")
+    let manual = PropagatedContext {
+        span: ctx.clone(), has_span: true,
+        baggage: parse_baggage("tenant=acme"), allowed_baggage: dup_allowed,
+    }
+    let injected = inject_baggage(manual)
+    assert injected.len() == 1
+    assert injected[0].value == "tenant=acme"
+}
+
+test "differential id export finish and entropy guards" {
+    // invalid context renders no traceparent at all
+    let forged = SpanContext {
+        trace_id: "LEAKID1".clone(), span_id: "x".clone(),
+        sampled: true, tracestate: "".clone(), remote: false,
+    }
+    assert forged.traceparent() == ""
+    assert inject_context(forged).is_empty()
+    // finish/requeue refuse spans whose IDs are invalid
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    let span = tracer.start_root("op", kind_server(), 0)
+    let bad = span.clone()
+    bad.context = forged.clone()
+    assert !tracer.finish(bad, 10)
+    assert tracer.pending() == 0
+    let batch = Vec.new<Span>()
+    batch.push(bad.clone())
+    assert tracer.requeue(batch) == 0
+    assert tracer.pending() == 0
+    // direct OTLP export skips invalid spans and invalid links
+    let good = tracer.start_root("good", kind_server(), 20)
+    let good_id = good.context.trace_id.clone()
+    good.links.push(SpanLink { context: forged.clone(), attrs: no_attrs(), dropped_attrs: 0 })
+    let spans = Vec.new<Span>()
+    spans.push(bad.clone()); spans.push(good.clone())
+    let payload = otlp_traces_json(tracer.resource, tracer.scope, spans)
+    assert !payload.contains("LEAKID1")
+    assert payload.contains(good_id)
+    // exemplars with forged IDs are not exported
+    let meter = Meter.new("svc", "")
+    assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 0, good.context)
+    meter.counters[0].points[0].exemplar_trace_id = "LEAKEX2"
+    meter.counters[0].points[0].exemplar_span_id = "x"
+    assert !otlp_metrics_json(meter).contains("LEAKEX2")
+    // child does not inherit a PII-bearing tracestate
+    let parent = SpanContext {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "vendor=alice@example.com".clone(), remote: true,
+    }
+    let child = tracer.start_child(parent, "handle", kind_server(), 30)
+    assert child.context.tracestate == ""
+    // rate limit cannot be reset by moving start_ns backwards
+    let limited = Tracer.new("svc", "", 123456789, 1000)
+    limited.with_rate_limit(2)
+    assert limited.start_root("a", kind_internal(), 2000000000).recording
+    assert limited.start_root("b", kind_internal(), 2000000001).recording
+    assert !limited.start_root("c", kind_internal(), 1000000000).recording
+    assert !limited.start_root("d", kind_internal(), 2000000002).recording
+    assert limited.start_root("e", kind_internal(), 3000000001).recording
+    // patterned "entropy" is refused, not labelled 256-bit
+    let sequential = Vec.new<u8>()
+    let si: u64 = 0
+    loop {
+        if si >= 40 { break }
+        sequential.push(si.to_u8())
+        si = si + 1
+    }
+    assert IdGenerator.from_entropy_bytes(sequential) is .None
+    let patterned = Vec.new<u8>()
+    let pi: u64 = 0
+    loop {
+        if pi >= 40 { break }
+        patterned.push((pi % 4 + 1).to_u8())
+        pi = pi + 1
+    }
+    assert IdGenerator.from_entropy_bytes(patterned) is .None
+    // hand-built malformed generator does not panic
+    let malformed = IdGenerator {
+        key: Vec.new<u32>(), nonce: Vec.new<u32>(), counter: 0,
+        buf: Vec.new<u64>(), buf_pos: 0, entropy_bits: 0,
+    }
+    assert valid_trace_id(malformed.next_trace_id())
+    // scope name is free text and is sanitised at export
+    let scope_payload = otlp_traces_json(tracer.resource,
+        Scope { name: "password=LEAKSCOPE3".clone(), version: "1".clone() },
+        Vec.new<Span>())
+    assert !scope_payload.contains("LEAKSCOPE3")
+    // log_json reserved keys are case-insensitive; severity is clamped
+    let logger = Logger.new("svc", "", severity_trace())
+    let forged_attrs = Vec.new<Attr>()
+    forged_attrs.push(attr_str("Body", "forged-body"))
+    assert logger.info("real", forged_attrs, 0, SpanContext.invalid())
+    let record = logger.peek()[0]
+    record.severity_number = 999
+    let line = log_json(record)
+    assert !line.contains("\"Body\"")
+    assert line.contains("\"severity_number\":24")
+}
+
+test "differential r2 opaque token path reset and query" {
+    let s = sanitize_text("GET /password/reset/Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789abcd HTTP/1.1")
+    assert !s.contains("Ab3dEf6hIjKlMnOp")
+    let s2 = sanitize_text("cb /auth/callback/9f8e7d6c5b4a39281706f5e4d3c2b1a0987654321 done")
+    assert !s2.contains("9f8e7d6c5b4a3928")
+    let s3 = sanitize_text("link https://app.example/verify?code=LEAKCODE1&next=/home")
+    assert !s3.contains("LEAKCODE1")
+    assert sanitize_text("POST /checkout").contains("/checkout")
+}
+
+test "differential r2 concatenated lowercase credentials" {
+    assert is_sensitive_key("useremail")
+    assert is_sensitive_key("sessioncookie")
+    assert is_sensitive_key("apisecret")
+    assert is_sensitive_key("bearertoken")
+    assert is_sensitive_key("emailaddress")
+    assert is_sensitive_key("phonenumber")
+    assert !is_sensitive_key("tokenizer")
+    assert !is_sensitive_key("author")
+    let s = sanitize_text("userpassword=LEAKCC1 clientsecret=LEAKCC2 accesstoken=LEAKCC3 sessioncookie=LEAKCC4 email=alice@example.org phone=+628123456789")
+    assert !s.contains("LEAKCC1")
+    assert !s.contains("LEAKCC2")
+    assert !s.contains("LEAKCC3")
+    assert !s.contains("LEAKCC4")
+    assert !s.contains("alice@example.org")
+    assert !s.contains("628123456789")
+}
+
+test "differential r2 baggage case variant duplicates" {
+    let entries = parse_baggage("tenant=acme,TENANT=evil,Tenant=other")
+    assert entries.len() == 1
+    assert (baggage_get(entries, "tenant") ?? "") == "other"
+    let raw = Vec.new<BaggageEntry>()
+    raw.push(BaggageEntry { key: "tenant", value: "acme", properties: "" })
+    raw.push(BaggageEntry { key: "TENANT", value: "evil", properties: "" })
+    let f = format_baggage_counted(raw)
+    assert f.header == "TENANT=evil"
+    assert f.dropped == 1
+    let props = parse_baggage("tenant=acme;ttl=1;TTL=2")
+    assert props[0].properties == "TTL=2"
+}
+
+test "differential r2 sampling decision manipulation" {
+    // forged local parent (remote=false, sampled=true) must not beat cap 0
+    let tracer = Tracer.new("svc", "", 123456789, 0)
+    let forged = SpanContext {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    assert !tracer.start_child(forged, "handle", kind_server(), 0).recording
+    // ground trace IDs: bucket is keyed, so IDs chosen against the old
+    // unkeyed permille (all < 100) must not all pass a 100 permille cap
+    let capped = Tracer.new("svc", "", 987654321, 100)
+    let passed: u64 = 0
+    let ids = Vec.new<str>()
+    ids.push("00000000000000010000000000000000")
+    ids.push("00000000000000020000000000000000")
+    ids.push("00000000000000030000000000000000")
+    ids.push("00000000000000040000000000000000")
+    ids.push("00000000000000050000000000000000")
+    ids.push("00000000000000060000000000000000")
+    ids.push("00000000000000070000000000000000")
+    ids.push("00000000000000080000000000000000")
+    ids.push("00000000000000090000000000000000")
+    ids.push("000000000000000a0000000000000000")
+    for id in ids {
+        let p = SpanContext {
+            trace_id: id.clone(), span_id: "00f067aa0ba902b7".clone(),
+            sampled: true, tracestate: "".clone(), remote: true,
+        }
+        if capped.start_child(p, "h", kind_server(), 0).recording { passed = passed + 1 }
+    }
+    assert passed < 10
+}
+
+test "differential r2 metric cardinality explosion" {
+    // junk (non-allowlisted) key names must not mint new series
+    let meter = Meter.new("svc", "")
+    let i: u64 = 0
+    loop {
+        if i >= 50 { break }
+        let a = Vec.new<Attr>()
+        a.push(attr_str("junk${i}", "x"))
+        assert meter.add("req", "d", "1", 1.0, a, 0)
+        i = i + 1
+    }
+    assert meter.counters[0].points.len() == 1
+    // instrument cap is global across counters+gauges+histograms
+    let m2 = Meter.new("svc", "")
+    m2.with_limits(10, 2)
+    assert m2.add("one", "d", "1", 1.0, no_attrs(), 0)
+    assert m2.record_gauge("two", "d", "1", 1.0, no_attrs(), 0)
+    assert !m2.record_histogram("three", "d", "1", default_bounds(), 1.0, no_attrs(), 0)
+}
+
+test "differential r2 exemplar and link caps" {
+    // exemplar cannot be overwritten by a second ctx within 1s
+    let meter = Meter.new("svc", "")
+    let c1 = SpanContext {
+        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    let c2 = SpanContext {
+        trace_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 1000000000, c1)
+    assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 1000000001, c2)
+    assert meter.counters[0].points[0].exemplar_trace_id == c1.trace_id
+    // cumulative event/link attribute budget per span
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    assert tracer.allow_attr_prefix("k")
+    let span = tracer.start_root("op", kind_server(), 0)
+    let e: u64 = 0
+    loop {
+        if e >= 128 { break }
+        let many = Vec.new<Attr>()
+        let j: u64 = 0
+        loop {
+            if j >= 128 { break }
+            many.push(attr_str("k${j}", "v"))
+            j = j + 1
+        }
+        span.add_event("ev", e, many)
+        e = e + 1
+    }
+    let total: u64 = 0
+    for ev in span.events { total = total + ev.attrs.len() }
+    assert total <= 2048
+}
+
+test "differential r2 log severity and body encoding" {
+    // zero-width / fullwidth / entity / double-percent encoded keywords
+    let s = sanitize_text("pass\u{200b}word=LEAKENC1")
+    assert !s.contains("LEAKENC1")
+    let s2 = sanitize_text("ｐａｓｓｗｏｒｄ=LEAKENC2")
+    assert !s2.contains("LEAKENC2")
+    let s3 = sanitize_text("password&#61;LEAKENC3 password%253DLEAKENC4 pass%77ord=LEAKENC5")
+    assert !s3.contains("LEAKENC3")
+    assert !s3.contains("LEAKENC4")
+    assert !s3.contains("LEAKENC5")
+    // ANSI / bidi controls stripped from body
+    let s4 = sanitize_text("ok\u{1b}[31mRED\u{202e}evil")
+    assert !s4.contains("\u{1b}")
+    assert !s4.contains("\u{202e}")
+    assert s4.contains("RED")
+}
+
+test "differential r2 opaque paths keep routes and templates" {
+    assert sanitize_text("GET /users/{id}/orders").contains("/users/{id}/orders")
+    assert sanitize_text("GET /auth/login").contains("/auth/login")
+    assert sanitize_text("GET /password/reset").contains("/password/reset")
+    assert sanitize_text("GET /v1/items/42").contains("/v1/items/42")
+    let uuid_path = sanitize_text("GET /users/550e8400-e29b-41d4-a716-446655440000/profile")
+    assert !uuid_path.contains("550e8400")
+    assert uuid_path.contains("/profile")
+    let numeric = sanitize_text("GET /orders/123456789")
+    assert !numeric.contains("123456789")
+    let query = sanitize_text("cb https://app.example/cb?state=LEAKST1&sig=LEAKST2&next=/home")
+    assert !query.contains("LEAKST1")
+    assert !query.contains("LEAKST2")
+    assert query.contains("next=/home")
+    // bare trace ID / UUID in free text is correlation, kept;
+    // padded base64 and card-length digit runs are not
+    assert sanitize_text("trace 4bf92f3577b34da6a3ce929d0e0e4736 done")
+        .contains("4bf92f3577b34da6a3ce929d0e0e4736")
+    let blob = sanitize_text("blob QWxhZGRpbjpvcGVuIHNlc2FtZQ== end")
+    assert !blob.contains("QWxhZGRpbjpvcGVu")
+    let card = sanitize_text("card 4111111111111111 end")
+    assert !card.contains("4111111111111111")
+    // lookalike prose survives the concatenated-keyword scan
+    let prose = sanitize_text("author=alice tokenizer=bert secretary=bob")
+    assert prose.contains("alice")
+    assert prose.contains("bert")
+    assert prose.contains("bob")
+    assert !is_sensitive_key("secretary")
+    assert is_sensitive_key("creditcard")
+    assert is_sensitive_key("token2")
+}
+
+test "differential r2 baggage and attr case identity" {
+    let entries = parse_baggage("tenant=acme,region=eu")
+    let updated = baggage_set(entries, "TENANT", "evil")
+    assert updated.len() == 2
+    assert (baggage_get(updated, "tenant") ?? "") == "evil"
+    assert baggage_remove(updated, "Tenant").len() == 1
+    // allowlist match stays exact: TENANT is not forwarded for tenant
+    let headers = Vec.new<Header>()
+    headers.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    headers.push(header("baggage", "TENANT=evil"))
+    let p = extract_all(headers)
+    assert propagated_allow_baggage(mut p, "tenant")
+    assert inject_all(p).len() == 1
+    // attribute keys dedup case-insensitively, last wins
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    let span = tracer.start_root("op", kind_server(), 0)
+    span.set_str("http.route", "/ok")
+    span.set_str("HTTP.ROUTE", "/evil")
+    assert span.attrs.len() == 1
+    assert (find_attr_ci(span.attrs, "http.route") ?? attr_str("", "")).s == "[REDACTED]"
+}
+
+test "differential r2 sampling inheritance and total point budget" {
+    // genuine sampled local root: children still inherit under the cap
+    let tracer = Tracer.new("svc", "", 88172645463325252, 500)
+    let inherited = false
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        let root = tracer.start_root("root", kind_server(), i * 1000000)
+        if root.recording {
+            let child = tracer.start_child(root.context, "child", kind_client(), i * 1000000 + 1)
+            assert child.recording
+            inherited = true
+            break
+        }
+        i = i + 1
+    }
+    assert inherited
+    // global point budget across instruments
+    let meter = Meter.new("svc", "")
+    meter.with_limits(100, 100)
+    meter.with_total_point_limit(5)
+    assert meter.allow_attr_key("user.id")
+    let j: u64 = 0
+    loop {
+        if j >= 20 { break }
+        let a = Vec.new<Attr>()
+        a.push(attr_str("user.id", "u${j}"))
+        let _ = meter.add("req${j % 4}", "d", "1", 1.0, a, 0)
+        j = j + 1
+    }
+    assert meter.total_points() <= 5
+    assert meter.dropped_recordings > 0
+    // exemplar may be replaced after the minimum interval
+    let m2 = Meter.new("svc", "")
+    let c1 = SpanContext {
+        trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    let c2 = SpanContext {
+        trace_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    assert m2.add_ctx("req", "d", "1", 1.0, no_attrs(), 1000000000, c1)
+    assert m2.add_ctx("req", "d", "1", 1.0, no_attrs(), 3000000000, c2)
+    assert m2.counters[0].points[0].exemplar_trace_id == c2.trace_id
+}
+
+test "differential r2 log encoding severity forms" {
+    // homoglyph inside an ASCII word, \u escape, entity letter
+    let s = sanitize_text("passw\u{43e}rd=LEAKH1")
+    assert !s.contains("LEAKH1")
+    let s2 = sanitize_text("\\u0070assword=LEAKH2 &#112;assword=LEAKH3")
+    assert !s2.contains("LEAKH2")
+    assert !s2.contains("LEAKH3")
+    // pure non-Latin text is not mangled
+    assert sanitize_text("αλφα βήτα").contains("αλφα")
+    // severity: numeric, fullwidth, zero-width forms parse; junk does not
+    assert (parse_severity("17") ?? 0) == 17
+    assert (parse_severity("ｉｎｆｏ") ?? 0) == severity_info()
+    assert (parse_severity("in\u{200b}fo") ?? 0) == severity_info()
+    assert parse_severity("25") is .None
+    assert parse_severity("info;fatal") is .None
+    // requeue refuses hand-built invalid severity
+    let logger = Logger.new("svc", "", severity_trace())
+    let bad = Vec.new<LogRecord>()
+    bad.push(LogRecord {
+        time_ns: 0, observed_ns: 0, severity_number: 999,
+        body: "x".clone(), attrs: no_attrs(), dropped_attrs: 0,
+        trace_id: "".clone(), span_id: "".clone(), sampled: false,
+        allowed_keys: Vec.new<str>(),
+    })
+    assert logger.requeue(bad) == 0
+    assert logger.invalid_dropped == 1
+}
+
+test "differential r3 non-latin and accented keywords" {
+    let s = sanitize_text("kata sandi=LEAKID1 katasandi=LEAKID2 kata  sandi: LEAKID3")
+    assert !s.contains("LEAKID1")
+    assert !s.contains("LEAKID2")
+    assert !s.contains("LEAKID3")
+    let s2 = sanitize_text("пароль=LEAKRU1 密码=LEAKZH1 パスワード=LEAKJA1 비밀번호=LEAKKO1")
+    assert !s2.contains("LEAKRU1")
+    assert !s2.contains("LEAKZH1")
+    assert !s2.contains("LEAKJA1")
+    assert !s2.contains("LEAKKO1")
+    let s2b = sanitize_text("\u{643}\u{644}\u{645}\u{629} \u{627}\u{644}\u{645}\u{631}\u{648}\u{631}=LEAKAR1 \u{5e1}\u{5d9}\u{5e1}\u{5de}\u{5d4}=LEAKHE1")
+    assert !s2b.contains("LEAKAR1")
+    assert !s2b.contains("LEAKHE1")
+    let s3 = sanitize_text("passwort=LEAKDE1 mot de passe=LEAKFR1 contraseña=LEAKES1 senha=LEAKPT1 wachtwoord=LEAKNL1 pin=LEAKPIN1")
+    assert !s3.contains("LEAKDE1")
+    assert !s3.contains("LEAKFR1")
+    assert !s3.contains("LEAKES1")
+    assert !s3.contains("LEAKPT1")
+    assert !s3.contains("LEAKNL1")
+    assert !s3.contains("LEAKPIN1")
+    // accented spellings of English keywords fold for matching only
+    let s4 = sanitize_text("pässword=LEAKACC1 tóken=LEAKACC2 sécret=LEAKACC3 pa\u{301}ssword=LEAKACC4")
+    assert !s4.contains("LEAKACC1")
+    assert !s4.contains("LEAKACC2")
+    assert !s4.contains("LEAKACC3")
+    assert !s4.contains("LEAKACC4")
+    // sensitive-key side: Latin-script variants, concatenated too
+    assert is_sensitive_key("katasandi")
+    assert is_sensitive_key("kata_sandi")
+    assert is_sensitive_key("passwort")
+    assert is_sensitive_key("userSenha")
+    // lookalike prose survives
+    let prose = sanitize_text("sandiego=alice author=bob tokenizer=bert")
+    assert prose.contains("alice")
+    assert prose.contains("bob")
+    assert prose.contains("bert")
+    assert !is_sensitive_key("sandiego")
+}
+
+test "differential r3 short token path non-action segment" {
+    let s = sanitize_text("GET /u/Ab3xY9q profile")
+    assert !s.contains("Ab3xY9q")
+    let s2 = sanitize_text("GET /s/x7k9p2q8 done")
+    assert !s2.contains("x7k9p2q8")
+    let s3 = sanitize_text("GET /files/a1b2c3d4/report")
+    assert !s3.contains("a1b2c3d4")
+    assert s3.contains("/report")
+    // slugs with trailing numbers, versions, templates survive
+    let keep = sanitize_text("GET /blog/post123 /users/john2026 /auth/oauth2 /releases/v2beta1 /algo/sha256 /users/{id}")
+    assert keep.contains("/blog/post123")
+    assert keep.contains("/users/john2026")
+    assert keep.contains("/auth/oauth2")
+    assert keep.contains("/releases/v2beta1")
+    assert keep.contains("/algo/sha256")
+    assert keep.contains("/users/{id}")
+}
+
+test "differential r3 export truncation dropped count" {
+    // hand-built span with 200 attrs: 128 emitted, 72 dropped, and
+    // the count must say so (was 0)
+    let tracer = Tracer.new("svc", "", 123456789, 1000)
+    let sp = tracer.start_root("op", kind_server(), 0)
+    sp.allowed_keys.push("k*")
+    let j: u64 = 0
+    loop {
+        if j >= 200 { break }
+        sp.attrs.push(Attr { key: "k${j}".clone(), kind: 0, s: "v".clone(), i: 0, f: 0.0, b: false })
+        j = j + 1
+    }
+    let batch = Vec.new<Span>()
+    batch.push(sp.clone())
+    let payload = otlp_traces_json(tracer.resource, tracer.scope, batch)
+    assert payload.contains("\"droppedAttributesCount\":72")
+    // event attrs under a partly-spent budget: fills use 2038 of
+    // 2048, a 200-attr event keeps 10 -> dropped 190, not 262
+    // (budget truncation and the 128 cap must not stack)
+    let sp2 = tracer.start_root("op2", kind_server(), 0)
+    sp2.allowed_keys.push("k*")
+    let e: u64 = 0
+    loop {
+        if e >= 16 { break }
+        let want: u64 = if e < 15 { 128 } else { 118 }
+        let ea = Vec.new<Attr>()
+        let m: u64 = 0
+        loop {
+            if m >= want { break }
+            ea.push(Attr { key: "k${m}".clone(), kind: 0, s: "v".clone(), i: 0, f: 0.0, b: false })
+            m = m + 1
+        }
+        sp2.events.push(SpanEvent { name: "fill".clone(), time_ns: 0, attrs: ea, dropped_attrs: 0 })
+        e = e + 1
+    }
+    let big = Vec.new<Attr>()
+    let k: u64 = 0
+    loop {
+        if k >= 200 { break }
+        big.push(Attr { key: "k${k}".clone(), kind: 0, s: "v".clone(), i: 0, f: 0.0, b: false })
+        k = k + 1
+    }
+    sp2.events.push(SpanEvent { name: "ev".clone(), time_ns: 0, attrs: big, dropped_attrs: 0 })
+    let batch2 = Vec.new<Span>()
+    batch2.push(sp2.clone())
+    let payload2 = otlp_traces_json(tracer.resource, tracer.scope, batch2)
+    assert payload2.contains("\"droppedAttributesCount\":190")
+    assert !payload2.contains("\"droppedAttributesCount\":262")
+}
+
+test "differential r3 exemplar forged context" {
+    // remote (propagated) context is attacker-chosen: never exemplar
+    let meter = Meter.new("svc", "")
+    let remote = SpanContext {
+        trace_id: "cccccccccccccccccccccccccccccccc".clone(),
+        span_id: "00f067aa0ba902b7".clone(), sampled: true,
+        tracestate: "".clone(), remote: true,
+    }
+    assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 1000000000, remote)
+    assert meter.counters[0].points[0].exemplar_trace_id.is_empty()
+    assert !otlp_metrics_json(meter).contains("cccccccccccccccccccccccccccccccc")
+    // future-dated exemplar cannot lock the slot forever
+    let future = SpanContext {
+        trace_id: "dddddddddddddddddddddddddddddddd".clone(),
+        span_id: "00f067aa0ba902c8".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 999999999999999999, future)
+    let legit = SpanContext {
+        trace_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".clone(),
+        span_id: "00f067aa0ba902d9".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    assert meter.add_ctx("req", "d", "1", 1.0, no_attrs(), 2000000000, legit)
+    assert meter.counters[0].points[0].exemplar_trace_id == legit.trace_id
+    // same-trace rewrite within 1s is rate-limited like any other
+    let churn = SpanContext {
+        trace_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".clone(),
+        span_id: "00f067aa0ba902ea".clone(), sampled: true,
+        tracestate: "".clone(), remote: false,
+    }
+    assert meter.add_ctx("req", "d", "1", 9.0, no_attrs(), 2000000001, churn)
+    assert meter.counters[0].points[0].exemplar_span_id == legit.span_id
+}
+
+test "differential r3 hand-built span trust" {
+    // flags flipped by hand do not beat a 0 sampling cap at finish
+    let tracer = Tracer.new("svc", "", 123456789, 0)
+    let forged = tracer.start_root("op", kind_server(), 5000)
+    forged.recording = true
+    forged.context.sampled = true
+    forged.ended = true
+    forged.end_ns = 0
+    assert !tracer.finish(forged, 6000)
+    assert tracer.pending() == 0
+    assert tracer.dropped == 1
+    // non-sampled span cannot re-enter through requeue
+    let dead = tracer.start_root("op", kind_server(), 0)
+    let batch = Vec.new<Span>()
+    batch.push(dead.clone())
+    assert tracer.requeue(batch) == 0
+    // genuine span: finish once, replay refused, end clamped
+    let t2 = Tracer.new("svc", "", 123456789, 1000)
+    let root = t2.start_root("op", kind_server(), 5000)
+    root.ended = true
+    root.end_ns = 0
+    root.parent_span_id = root.context.span_id.clone()
+    assert t2.finish(root.clone(), 6000)
+    assert !t2.finish(root.clone(), 6000)
+    assert t2.pending() == 1
+    let payload = t2.peek_json()
+    assert payload.contains("\"endTimeUnixNano\":\"5000\"")
+    assert !payload.contains("parentSpanId")
+    // drained genuine span requeues exactly once
+    let drained = t2.drain()
+    assert t2.requeue(drained.clone()) == 1
+    assert t2.requeue(drained) == 0
+    assert t2.pending() == 1
 }

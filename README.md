@@ -6,17 +6,28 @@ W3C context propagation. Part of
 [Bloodstack](https://github.com/0xLulzSec/bloodstack), the application
 layer for Blood Lang.
 
-No FFI, no dependencies, no I/O: time is explicit (unix nanoseconds
-supplied by the caller), trace/span IDs come from a seeded generator the
-caller seeds from real entropy, and the caller POSTs the JSON payloads
-built here to its collector. Every behaviour is therefore deterministic
-and testable without clock, random, or network capabilities.
+No FFI, no dependencies, no I/O of its own: time is explicit (unix
+nanoseconds supplied by the caller) and the caller POSTs the JSON
+payloads built here to its collector.
 
-**Seed warning:** the ID generator is xorshift64*, not a CSPRNG. Seed
-each process with at least 64 bits of OS entropy
-(`Tracer.new_checked` refuses a zero seed); a fixed seed such as `42`
-in examples/tests is for demos only — replicas sharing a seed mint
-colliding, predictable trace IDs.
+**ID entropy:** trace/span IDs come from a ChaCha20 keystream
+generator. Production constructors draw a 256-bit key from OS entropy
+through the caller-provided `std.sys.Random` service and fail closed
+(`None`, never a predictable fallback) when entropy is unavailable:
+
+```blood
+let tracer = provide { std.sys.Random.Live } {
+    bloodstack_otel.Tracer.from_os_entropy("checkout", "1.2.0", 1000)
+}
+```
+
+Your package needs the `.Random` capability; this package stays
+`caps: []` because the need is caller-passed. Callers holding their
+own entropy bytes can use `Tracer.from_entropy_bytes` (≥32 bytes).
+The seeded `Tracer.new` remains deterministic for tests/replays —
+its entropy is only the 64-bit seed, so a fixed seed such as `42`
+mints predictable, colliding IDs across replicas;
+`Tracer.new_checked` refuses zero/weak (<2^32) seeds.
 
 ## Install
 
@@ -29,7 +40,7 @@ Or vendor the package and add it as a path dependency in `package.blood`.
 ## Traces
 
 ```blood
-let tracer = bloodstack_otel.Tracer.new("checkout", "1.2.0", seed, 1000)
+let tracer = bloodstack_otel.Tracer.new("checkout", "1.2.0", seed, 1000)  // tests; production: from_os_entropy
 let root = tracer.start_root("POST /checkout", bloodstack_otel.kind_server(), now_ns)
 root.set_str("http.request.method", "POST")
 root.set_int("http.response.status_code", 200)
@@ -46,15 +57,22 @@ let payload = tracer.export_json()   // OTLP/JSON for /v1/traces, drains the bat
 - Typed attributes (`set_str/int/float/bool`), events, links,
   `record_error` (exception event + error status), status codes
   `status_unset/ok/error` (OK is final, per the OTel API spec).
-- Attribute/event/link limits (128 each) with dropped counters that are
-  exported as `droppedAttributesCount` etc.
-- Parent-based sampling: local children follow the parent's sampled
-  flag; root sampling is a deterministic ratio (`sampler_permille`,
-  0–1000) over the full trace ID. A **remote** parent's sampled flag
-  is additionally capped by `remote_parent_permille` (default: the
-  same ratio), so an attacker sending `traceparent: …-01` cannot
-  force 100% recording; raise it with `with_remote_parent_permille`
-  only for trusted upstreams. Recording is rate-limited per second
+- Attribute/event/link limits (128 each) plus a cumulative
+  event+link attribute budget (2048 per span, enforced at ingest and
+  export) with dropped counters exported as
+  `droppedAttributesCount` etc.
+- Parent-based sampling: root sampling is a ratio
+  (`sampler_permille`, 0–1000) over a **keyed** hash of the trace ID
+  (salted with this tracer's ID-generator key), so trace IDs cannot
+  be ground offline into the sampled bucket. A sampled flag is never
+  trusted outright: a remote parent is capped by
+  `remote_parent_permille` (default: the same ratio) and a local
+  parent by the larger of the two — a genuine local root sampled by
+  this tracer already sits under the cap, so its children inherit,
+  while a hand-built context with `remote=false` gains nothing.
+  Raise `with_remote_parent_permille` only for trusted upstreams.
+  Tradeoff: two tracer instances with different keys may disagree on
+  the cap for the same remote trace. Recording is rate-limited per second
   (default 10000, `with_rate_limit`). Non-sampled spans are
   non-recording and are never exported, and the finished-span buffer
   is capped (4096, overflow counted) so a stalled exporter cannot
@@ -86,14 +104,23 @@ let payload = bloodstack_otel.otlp_metrics_json(meter)   // /v1/metrics
   set's key); cumulative temporality. Cardinality is capped per
   instrument (default 2000 points, `Meter.with_limits`): excess
   recordings aggregate into an `otel.metric.overflow=true` point
-  instead of exploding backend series. Instrument count is capped
-  too, names/units are validated, negative histogram values and
+  instead of exploding backend series. The instrument cap is global
+  across counters/gauges/histograms, and a global point budget
+  (default 20000, `Meter.with_total_point_limit`) bounds total
+  series across instruments; non-allowlisted metric attributes are
+  dropped (counted) rather than kept as redacted placeholders, so
+  junk key names cannot mint series. Negative histogram values and
   sums that would overflow to Infinity are rejected, and
   `prune_stale(now_ns, ttl_ns)` drops dead series. Histograms track
   count/sum/min/max and bucket counts, with `mean()` and an
   interpolated `histogram_quantile` (None outside q∈[0,1]).
-- Sampled span contexts passed to `add_ctx` / `record_histogram_ctx`
-  become exemplars in the export.
+- Sampled **local** span contexts passed to `add_ctx` /
+  `record_histogram_ctx` become exemplars in the export (one per
+  point, replaced at most once per second so a forged context
+  cannot churn the slot, and a future-dated exemplar cannot lock
+  it). A remote/propagated context is never an exemplar — its
+  trace ID and sampled flag are caller-of-the-request chosen —
+  pass the local child span's context instead.
 
 ## Structured logs
 
@@ -112,7 +139,9 @@ where a severe record evicts the least severe buffered one instead
 of losing to it, dropped/filtered/invalid counters, and automatic
 trace/span correlation from the span context. Reserved attribute
 keys (`body`, `severity`, `trace_id`, …) cannot forge `log_json`
-fields.
+fields. `parse_severity` accepts names and numeric 1–24, after
+encoding normalisation (fullwidth/zero-width spellings parse as the
+same severity).
 
 ## Context propagation
 
@@ -135,7 +164,11 @@ if malformed. Baggage keys must be RFC 7230 tokens (no CRLF/comma
 header injection), sensitive keys (`session`, `token`, `cookie`, …)
 are dropped on parse and can never be set or forwarded, properties
 are re-validated, and the header is capped at 64 entries / 8192
-bytes. **Extracted baggage is not forwarded by default**: allowlist
+bytes. Baggage keys (and property keys) dedup **case-insensitively**,
+last wins, so `tenant`/`TENANT` cannot smuggle two values; the
+forwarding allowlist still matches exactly, so a case variant is
+never forwarded under another spelling's allowance. Attribute keys
+likewise dedup case-insensitively. **Extracted baggage is not forwarded by default**: allowlist
 each key explicitly —
 
 ```blood
@@ -169,17 +202,63 @@ attribute values (`stringValue`/`intValue`/`doubleValue`/`boolValue`).
 
 ## Security defaults
 
-Every ingest point (span/log/metric/resource attributes, error
-messages, log bodies) and the export boundary sanitise: sensitive
-keys (`authorization`, `cookie`, `password`, `token`, `api_key`,
-`user.email`, `db.statement`, …) are redacted wholesale, and free
-text is scanned for Bearer/Basic credentials, `key=value` secrets,
-JWTs, URL userinfo and e-mail addresses. Attribute keys/values and
-text are length-capped with honest dropped counts. This is a
-denylist, not a proof — still prefer route templates over raw URLs
-and keep PII out of attributes. `Tracer`/`Meter`/`Logger` are not
-internally synchronised: use one owner per instance or an external
-lock.
+Attribute redaction is an **allowlist per signal**, not a denylist:
+only built-in semantic-convention keys for that signal keep their
+values at ingest and again at export; every other key's value is
+redacted wholesale (a key allowlisted for one signal, e.g.
+`service.name` on resources, is still redacted on spans). Custom
+keys are opted in explicitly per instance —
+`tracer.allow_attr_key("cache.hit")`, `meter.allow_attr_prefix("app.")`,
+`logger.allow_attr_key(...)`, `allow_resource_attr_key(...)` — and
+sensitive keys (`authorization`, `cookie`, `password`, `token`,
+`api_key`, `user.email`, `db.statement`, …) can never be
+allowlisted, exact or by prefix — in any spelling: camelCase
+(`clientSecret`), dotted/dashed (`api.key`, `pass-word`), and
+percent-encoded (`pass%77ord`), and concatenated-lowercase
+(`useremail`, `sessioncookie`, `apisecret` — dictionary-segmented,
+so `tokenizer`/`author` stay clean) forms are all recognised, and there
+are no prefix wildcards in the built-in lists (`otel.custom` /
+`exception.custom` grant nothing). Note the metric consequence:
+values of non-allowlisted metric attributes collapse into one series
+identity until the key is allowlisted. Free text (log bodies, span
+names, error messages) cannot be allowlisted, so it is first
+encoding-normalised — percent/entity/`\u` escapes of keyword
+characters decoded (including double encoding), fullwidth folded to
+ASCII, zero-width/bidi/ANSI/control characters stripped, and
+Cyrillic/Greek homoglyphs inside ASCII words folded to Latin (pure
+non-Latin text is untouched; the normalised text is what exports) —
+then scanned for Bearer/Basic credentials, `key=value` secrets
+(including compound and concatenated keys like `session_id`,
+`passwordHash`, `userpassword`, JSON-quoted keys, and tab/`%20`
+separators, non-English credential keywords — `kata sandi`,
+`passwort`, `mot de passe`, `contraseña`, `senha`, `пароль`,
+`密码`, `パスワード`, … — and accented spellings like `pässword`,
+matched without rewriting the exported text), opaque credentials
+as path segments (`/password/reset/<token>`, `/users/<uuid>`, long
+digit IDs, and short opaque codes after any segment —
+`/u/Ab3xY9q`, `/s/x7k9p2q8` — while slugs with trailing numbers
+and version segments survive) and
+query parameters (`?code=`, `&state=`, `?sig=`), standalone opaque
+tokens (long mixed-case runs, long hex, padded base64, card-length
+digit runs; a bare 32-hex trace ID or UUID is kept for correlation),
+JWTs, well-known token shapes (`ghp_…`, `sk_live_…`, `AKIA…`), PEM
+private-key blocks, URL userinfo (with or without a password), and
+e-mail addresses; baggage values/properties and tracestate pass the
+same scan before forwarding. That scan is a denylist, not a proof —
+still prefer route templates over raw URLs. Attribute keys/values and
+text are length-capped with honest dropped counts — including
+export-time truncation of hand-built spans/events/links/logs/
+resources, counted once — and `format_baggage_counted` reports how
+many baggage entries were dropped (invalid/sensitive/duplicate/
+over-cap). A span's `recording`/`sampled` flags are re-checked
+against the keyed sampling bucket at `finish`/`requeue`, and the
+same span cannot be buffered twice, so a hand-built span cannot
+bypass a sampling cap below 1000. Payload builders cap one payload
+at a full buffer (4096 spans/records, the meter's point budget);
+batch larger volumes with peek/ack — ingest-side overflow is
+counted in `sdk_self_metrics_json`.
+`Tracer`/`Meter`/`Logger` are not internally synchronised: use one
+owner per instance or an external lock.
 
 ## Scope and limits
 
@@ -187,14 +266,15 @@ This is the signal model + payload layer, not an SDK with background
 exporters: there is no network client, batching timer, or retry loop —
 the caller owns transport and scheduling. Attribute values are scalar
 (string/int/double/bool); array-valued attributes are not supported yet.
-Metrics are cumulative only (no delta temporality or views). IDs come
-from a seeded PRNG (see seed warning above), not a CSPRNG.
+Metrics are cumulative only (no delta temporality or views). The
+seeded ID constructor is deterministic by design (tests/replays);
+production IDs need `from_os_entropy`/`from_entropy_bytes`.
 
 ## Development
 
 ```bash
 blood check
-blood test --release    # 33 tests
+blood test --release    # 56 tests
 cd examples && blood run     # demo: headers + traces/metrics/logs payloads
 ```
 

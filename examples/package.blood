@@ -3,8 +3,8 @@ Package {
     name: "bloodstack_otel_example"
     version: "0.1.0"
     entry: "bloodstack_otel.main"
-    caps: [.Stdio]
+    caps: [.Stdio, .Random]
     deps: [
-        Dep { name: "bloodstack_otel", source: .Path { path: ".." }, caps: [] }
+        Dep { name: "bloodstack_otel", source: .Path { path: ".." }, caps: [.Random] }
     ]
 }
