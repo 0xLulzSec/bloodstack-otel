@@ -220,10 +220,23 @@ let outbound = bloodstack_otel.inject_all(propagated)  // baggage rides only wit
 ## Exporting to a collector
 
 ```blood
-let url = bloodstack_otel.otlp_endpoint("https://collector.example.com:4318", "traces")
-let headers = bloodstack_otel.otlp_headers_for("https://collector.example.com:4318", api_key)
-// POST payload to url with those headers using your HTTP client
+let exporter = bloodstack_otel.OtlpExporter.new(
+    "https://collector.example.com:4318", api_key)  // None: invalid base/key
+let request = exporter.traces_request(mut tracer)   // Option<OtlpRequest>
+// POST request.body to request.url with request.headers using your
+// HTTP client, then tracer.ack(peeked_count) once it succeeds.
+// metrics_request(meter) / logs_request(mut logger) likewise.
 ```
+
+`OtlpExporter` is serialization only: it binds a validated collector
+base and API key to the payload builders so endpoint, headers, and
+body cannot drift apart, and fails closed (`None`) on an invalid
+base or key — including a hand-built or mutated exporter, which is
+re-validated on every use. `OtlpExporter.new_public` additionally
+refuses private/loopback/metadata collectors for a base URL that is
+not fully trusted. Building a request sends nothing and drains
+nothing (peek semantics). The lower-level `otlp_endpoint` /
+`otlp_headers_for` / `*_json` builders remain available.
 
 `otlp_endpoint` returns `""` for an invalid base: `https` anywhere,
 `http` only to loopback (`localhost`/`127.0.0.1`/`[::1]`), and no
@@ -309,8 +322,9 @@ owner per instance or an external lock.
 ## Scope and limits
 
 This is the signal model + payload layer, not an SDK with background
-exporters: there is no network client, batching timer, or retry loop —
-the caller owns transport and scheduling. Attribute values are scalar
+exporters: `OtlpExporter` only serializes ready-to-send requests;
+there is no network client, batching timer, or retry loop — the
+caller owns transport, scheduling, and delivery confirmation. Attribute values are scalar
 (string/int/double/bool); array-valued attributes are not supported yet.
 Metrics are cumulative only (no delta temporality or views). The
 seeded ID constructor is deterministic by design (tests/replays);
