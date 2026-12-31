@@ -1,0 +1,32 @@
+namespace bloodstack_otel
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t0: u64 = 1700000000000000000
+    let tracer = Tracer.new("checkout", "1.2.0", 42, 1000)
+    let root = tracer.start_root("POST /checkout", kind_server(), t0)
+    root.set_str("http.request.method", "POST")
+    root.set_int("http.response.status_code", 200)
+    let child = tracer.start_child(root.context, "db.query", kind_client(), t0 + 1000000)
+    child.set_str("db.system", "postgresql")
+    let _ = child.end(t0 + 4000000)
+    let _ = tracer.finish(child, t0 + 4000000)
+    let _ = tracer.finish(root, t0 + 9000000)
+
+    let meter = Meter.new("checkout", "1.2.0")
+    let attrs = Vec.new<Attr>()
+    attrs.push(attr_str("http.route", "/checkout"))
+    let _ = meter.add_ctx("http.server.requests", "requests served", "{request}", 1.0, attrs, t0, root.context)
+    let _ = meter.record_histogram_ctx("http.server.duration", "request duration", "ms", default_bounds(), 12.5, attrs, t0, root.context)
+    let _ = meter.record_gauge("process.connections", "open connections", "{connection}", 7.0, Vec.new<Attr>(), t0)
+
+    let logger = Logger.new("checkout", "1.2.0", severity_info())
+    let _ = logger.info("checkout complete", attrs, t0 + 9000000, root.context)
+
+    for h in inject_context(root.context) {
+        std.sys.Stdio.write_out("${h.name}: ${h.value}\n")?
+    }
+    std.sys.Stdio.write_out("${otlp_endpoint("http://localhost:4318/", "traces")}\n")?
+    std.sys.Stdio.write_out("${tracer.export_json()}\n")?
+    std.sys.Stdio.write_out("${otlp_metrics_json(meter)}\n")?
+    std.sys.Stdio.write_out("${logger.export_json()}\n")?
+}

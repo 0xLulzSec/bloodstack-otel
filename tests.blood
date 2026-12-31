@@ -1,0 +1,406 @@
+namespace bloodstack_otel
+
+fn no_attrs() -> Vec<Attr> { Vec.new<Attr>() }
+
+fn route_attrs() -> Vec<Attr> {
+    let a = Vec.new<Attr>()
+    a.push(attr_str("http.route", "/checkout"))
+    a
+}
+
+test "id validation" {
+    assert valid_trace_id("4bf92f3577b34da6a3ce929d0e0e4736")
+    assert !valid_trace_id("00000000000000000000000000000000")
+    assert !valid_trace_id("4BF92F3577B34DA6A3CE929D0E0E4736")
+    assert !valid_trace_id("abc")
+    assert valid_span_id("00f067aa0ba902b7")
+    assert !valid_span_id("0000000000000000")
+    assert !valid_span_id("00f067aa0ba902b")
+}
+
+test "id generator deterministic and valid" {
+    let a = IdGenerator.new(42)
+    let b = IdGenerator.new(42)
+    assert a.next_trace_id() == b.next_trace_id()
+    assert a.next_span_id() == b.next_span_id()
+    let g = IdGenerator.new(0)
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        assert valid_trace_id(g.next_trace_id())
+        assert valid_span_id(g.next_span_id())
+        i = i + 1
+    }
+}
+
+test "traceparent round trip" {
+    let ctx = SpanContext {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".clone(),
+        span_id: "00f067aa0ba902b7".clone(),
+        sampled: true, tracestate: "".clone(), remote: false,
+    }
+    assert ctx.traceparent() == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let parsed = parse_traceparent(ctx.traceparent()) ?? SpanContext.invalid()
+    assert parsed.trace_id == ctx.trace_id
+    assert parsed.span_id == ctx.span_id
+    assert parsed.sampled
+    assert parsed.remote
+    let unsampled = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00") ?? SpanContext.invalid()
+    assert !unsampled.sampled
+}
+
+test "traceparent rejects malformed" {
+    assert parse_traceparent("") is .None
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g") is .None
+    // future version with extra field is tolerated
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .Some(_)
+}
+
+test "tracestate validation" {
+    assert valid_tracestate("")
+    assert valid_tracestate("congo=t61rcWkgMzE,rojo=00f067aa0ba902b7")
+    assert valid_tracestate("fw529a3039@dt=0101")
+    assert !valid_tracestate("ConGo=abc")
+    assert !valid_tracestate("noequals")
+    assert !valid_tracestate("key=")
+    assert !valid_tracestate("=value")
+    assert !valid_tracestate("key=a=b")
+}
+
+test "header propagation case insensitive" {
+    let ctx = SpanContext {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".clone(),
+        span_id: "00f067aa0ba902b7".clone(),
+        sampled: true, tracestate: "vendor=abc".clone(), remote: false,
+    }
+    let headers = inject_context(ctx)
+    assert headers.len() == 2
+    assert headers[0].name == "traceparent"
+    assert headers[1].name == "tracestate"
+    let upper = Vec.new<Header>()
+    upper.push(header("TraceParent", headers[0].value))
+    upper.push(header("TRACESTATE", "vendor=abc"))
+    let got = extract_context(upper) ?? SpanContext.invalid()
+    assert got.trace_id == ctx.trace_id
+    assert got.tracestate == "vendor=abc"
+    assert extract_context(Vec.new<Header>()) is .None
+    // invalid tracestate is dropped, traceparent still extracted
+    let bad = Vec.new<Header>()
+    bad.push(header("traceparent", headers[0].value))
+    bad.push(header("tracestate", "BAD KEY=x"))
+    let got2 = extract_context(bad) ?? SpanContext.invalid()
+    assert got2.tracestate == ""
+    // invalid context injects nothing
+    assert inject_context(SpanContext.invalid()).is_empty()
+}
+
+test "baggage parse format round trip" {
+    let entries = parse_baggage("userId=alice,serverNode=DF%2028,isProduction=false;ttl=60")
+    assert entries.len() == 3
+    assert (baggage_get(entries, "userId") ?? "") == "alice"
+    assert (baggage_get(entries, "serverNode") ?? "") == "DF 28"
+    assert entries[2].properties == "ttl=60"
+    let formatted = format_baggage(entries)
+    assert formatted.contains("serverNode=DF%2028")
+    let again = parse_baggage(formatted)
+    assert (baggage_get(again, "serverNode") ?? "") == "DF 28"
+    // malformed members skipped
+    assert parse_baggage("=x,ok=1,novalue,,also=2").len() == 2
+    let updated = baggage_set(entries, "userId", "bob")
+    assert (baggage_get(updated, "userId") ?? "") == "bob"
+    assert updated.len() == 3
+    let removed = baggage_remove(updated, "userId")
+    assert baggage_get(removed, "userId") is .None
+    assert removed.len() == 2
+}
+
+test "extract and inject all" {
+    let headers = Vec.new<Header>()
+    headers.push(header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+    headers.push(header("baggage", "tenant=acme"))
+    let p = extract_all(headers)
+    assert p.has_span
+    assert (baggage_get(p.baggage, "tenant") ?? "") == "acme"
+    let out = inject_all(p)
+    assert out.len() == 2
+    let empty = extract_all(Vec.new<Header>())
+    assert !empty.has_span
+    assert empty.baggage.is_empty()
+}
+
+test "span lifecycle attrs events status" {
+    let tracer = Tracer.new("svc", "1.0", 7, 1000)
+    let span = tracer.start_root("op", kind_server(), 1000)
+    assert span.context.is_valid()
+    assert span.context.sampled
+    assert span.recording
+    span.set_str("k", "v1")
+    span.set_str("k", "v2")
+    assert span.attrs.len() == 1
+    assert (find_attr(span.attrs, "k") ?? attr_str("", "")).s == "v2"
+    span.set_int("n", 42)
+    span.set_float("f", 1.5)
+    span.set_bool("b", true)
+    span.add_event("cache.miss", 1100, no_attrs())
+    span.record_error("boom", 1200)
+    assert span.status_code == status_error()
+    assert span.status_message == "boom"
+    assert span.events.len() == 2
+    assert span.events[1].name == "exception"
+    assert span.end(2000)
+    assert !span.end(3000)
+    assert span.duration_ns() == 1000
+    // mutations after end are ignored
+    span.set_str("late", "x")
+    assert find_attr(span.attrs, "late") is .None
+    assert tracer.finish(span, 2000)
+    assert tracer.pending() == 1
+    assert tracer.drain().len() == 1
+    assert tracer.pending() == 0
+}
+
+test "span end clamped and ok status final" {
+    let tracer = Tracer.new("svc", "", 7, 1000)
+    let span = tracer.start_root("op", kind_internal(), 5000)
+    span.set_status(status_ok(), "")
+    span.set_status(status_error(), "late error")
+    assert span.status_code == status_ok()
+    assert span.end(4000)
+    assert span.end_ns == 5000
+    assert span.duration_ns() == 0
+}
+
+test "child inherits trace and sampling" {
+    let tracer = Tracer.new("svc", "", 9, 1000)
+    let parent = tracer.start_root("parent", kind_server(), 0)
+    let child = tracer.start_child(parent.context, "child", kind_client(), 10)
+    assert child.context.trace_id == parent.context.trace_id
+    assert child.context.span_id != parent.context.span_id
+    assert child.parent_span_id == parent.context.span_id
+    // remote unsampled parent: child not recording, finish drops it
+    let remote = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00") ?? SpanContext.invalid()
+    let orphan = tracer.start_child(remote, "orphan", kind_server(), 0)
+    assert !orphan.recording
+    orphan.set_str("ignored", "x")
+    assert orphan.attrs.is_empty()
+    assert !tracer.finish(orphan, 100)
+    assert tracer.dropped == 1
+    // invalid parent starts a new root
+    let root2 = tracer.start_child(SpanContext.invalid(), "root2", kind_server(), 0)
+    assert root2.parent_span_id == ""
+}
+
+test "sampler zero drops roots" {
+    let tracer = Tracer.new("svc", "", 3, 0)
+    let span = tracer.start_root("op", kind_internal(), 0)
+    assert !span.context.sampled
+    assert !tracer.finish(span, 10)
+    assert tracer.pending() == 0
+}
+
+test "span attr limit counts drops" {
+    let tracer = Tracer.new("svc", "", 5, 1000)
+    let span = tracer.start_root("op", kind_internal(), 0)
+    let i: u64 = 0
+    loop {
+        if i >= 130 { break }
+        span.set_int("k${i}", i.to_i64())
+        i = i + 1
+    }
+    assert span.attrs.len() == 128
+    assert span.dropped_attrs == 2
+    // updating an existing key still works at the limit
+    span.set_int("k0", 999)
+    assert (find_attr(span.attrs, "k0") ?? attr_int("", 0)).i == 999
+}
+
+test "counter adds by attribute set" {
+    let meter = Meter.new("svc", "1.0")
+    assert meter.add("requests", "d", "{request}", 1.0, route_attrs(), 100)
+    assert meter.add("requests", "d", "{request}", 2.0, route_attrs(), 200)
+    assert meter.add("requests", "d", "{request}", 5.0, no_attrs(), 200)
+    assert (meter.counter_value("requests", route_attrs()) ?? 0.0) == 3.0
+    assert (meter.counter_value("requests", no_attrs()) ?? 0.0) == 5.0
+    assert meter.counter_value("missing", no_attrs()) is .None
+    // negative delta rejected for monotonic counter
+    assert !meter.add("requests", "d", "{request}", 0.0 - 1.0, route_attrs(), 300)
+    assert (meter.counter_value("requests", route_attrs()) ?? 0.0) == 3.0
+}
+
+test "updown counter and gauge" {
+    let meter = Meter.new("svc", "")
+    assert meter.add_updown("queue.depth", "d", "{item}", 10.0, no_attrs(), 0)
+    assert meter.add_updown("queue.depth", "d", "{item}", 0.0 - 3.0, no_attrs(), 1)
+    assert (meter.counter_value("queue.depth", no_attrs()) ?? 0.0) == 7.0
+    // mixing monotonic and updown on one name is refused
+    assert !meter.add("queue.depth", "d", "{item}", 1.0, no_attrs(), 2)
+    assert meter.record_gauge("temperature", "d", "Cel", 21.5, no_attrs(), 0)
+    assert meter.record_gauge("temperature", "d", "Cel", 22.0, no_attrs(), 1)
+    assert (meter.gauge_value("temperature", no_attrs()) ?? 0.0) == 22.0
+}
+
+test "histogram buckets sum mean quantile" {
+    let meter = Meter.new("svc", "")
+    let bounds = Vec.new<f64>()
+    bounds.push(10.0); bounds.push(50.0); bounds.push(100.0)
+    assert meter.record_histogram("duration", "d", "ms", bounds, 5.0, no_attrs(), 0)
+    assert meter.record_histogram("duration", "d", "ms", bounds, 10.0, no_attrs(), 1)
+    assert meter.record_histogram("duration", "d", "ms", bounds, 30.0, no_attrs(), 2)
+    assert meter.record_histogram("duration", "d", "ms", bounds, 500.0, no_attrs(), 3)
+    let p = meter.histogram_point("duration", no_attrs()) ?? HistPoint {
+        attrs: no_attrs(), count: 0, sum: 0.0, min: 0.0, max: 0.0,
+        bucket_counts: Vec.new<u64>(), start_ns: 0, time_ns: 0,
+        exemplar_trace_id: "", exemplar_span_id: "", exemplar_value: 0.0, exemplar_time_ns: 0,
+    }
+    assert p.count == 4
+    assert p.sum == 545.0
+    assert p.min == 5.0
+    assert p.max == 500.0
+    assert p.bucket_counts.len() == 4
+    assert p.bucket_counts[0] == 2
+    assert p.bucket_counts[1] == 1
+    assert p.bucket_counts[2] == 0
+    assert p.bucket_counts[3] == 1
+    assert p.mean() == 136.25
+    let p50 = histogram_quantile(bounds, p, 0.5) ?? 0.0
+    assert p50 >= 5.0 && p50 <= 10.0
+    // invalid bounds rejected
+    let bad = Vec.new<f64>()
+    bad.push(50.0); bad.push(10.0)
+    assert !meter.record_histogram("other", "d", "ms", bad, 1.0, no_attrs(), 0)
+    assert valid_bounds(default_bounds())
+    assert default_bounds().len() == 15
+}
+
+test "attrs key order insensitive" {
+    let a = Vec.new<Attr>()
+    a.push(attr_str("x", "1")); a.push(attr_int("y", 2))
+    let b = Vec.new<Attr>()
+    b.push(attr_int("y", 2)); b.push(attr_str("x", "1"))
+    assert attrs_key(a) == attrs_key(b)
+    let meter = Meter.new("svc", "")
+    assert meter.add("c", "d", "1", 1.0, a, 0)
+    assert meter.add("c", "d", "1", 1.0, b, 1)
+    assert (meter.counter_value("c", a) ?? 0.0) == 2.0
+}
+
+test "logs severity filter and correlation" {
+    let logger = Logger.new("svc", "1.0", severity_info())
+    let ctx = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? SpanContext.invalid()
+    assert !logger.debug("quiet", no_attrs(), 0, ctx)
+    assert logger.filtered == 1
+    assert logger.info("hello \"world\"", route_attrs(), 100, ctx)
+    assert logger.error("bad", no_attrs(), 200, SpanContext.invalid())
+    assert logger.pending() == 2
+    let records = logger.drain()
+    assert records[0].trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert records[0].sampled
+    let line = log_json(records[0])
+    assert line.contains("\"severity\":\"INFO\"")
+    assert line.contains("hello \\\"world\\\"")
+    assert line.contains("\"http.route\":\"/checkout\"")
+    assert line.contains("\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")
+    assert severity_name(9) == "INFO"
+    assert severity_name(13) == "WARN"
+    assert severity_name(0) == "UNSPECIFIED"
+    assert (parse_severity("warning") ?? 0) == severity_warn()
+    assert parse_severity("nope") is .None
+}
+
+test "otlp traces payload" {
+    let tracer = Tracer.new("checkout", "1.2.0", 42, 1000)
+    let root = tracer.start_root("POST /checkout", kind_server(), 1000000000)
+    root.set_str("http.request.method", "POST")
+    root.set_int("http.response.status_code", 200)
+    root.set_bool("cache.hit", true)
+    root.set_float("score", 1.5)
+    root.add_event("exception", 1100000000, no_attrs())
+    root.set_status(status_ok(), "")
+    assert tracer.finish(root, 2000000000)
+    let json = tracer.export_json()
+    assert json.starts_with("{\"resourceSpans\":[{\"resource\":{\"attributes\":[")
+    assert json.contains("\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout\"}")
+    assert json.contains("\"name\":\"POST /checkout\",\"kind\":2")
+    assert json.contains("\"startTimeUnixNano\":\"1000000000\"")
+    assert json.contains("\"endTimeUnixNano\":\"2000000000\"")
+    assert json.contains("\"intValue\":\"200\"")
+    assert json.contains("\"boolValue\":true")
+    assert json.contains("\"doubleValue\":1.5")
+    assert json.contains("\"status\":{\"code\":1}")
+    assert json.contains("\"traceId\":\"${root.context.trace_id}\"")
+    // drained: second export has no spans
+    assert tracer.export_json().contains("\"spans\":[]")
+}
+
+test "otlp metrics payload" {
+    let meter = Meter.new("svc", "1.0")
+    let ctx = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? SpanContext.invalid()
+    assert meter.add_ctx("requests", "d", "{request}", 3.0, route_attrs(), 100, ctx)
+    assert meter.add_updown("queue.depth", "d", "{item}", 7.0, no_attrs(), 100)
+    assert meter.record_gauge("temperature", "d", "Cel", 21.5, no_attrs(), 100)
+    let bounds = Vec.new<f64>()
+    bounds.push(10.0); bounds.push(50.0)
+    assert meter.record_histogram_ctx("duration", "d", "ms", bounds, 30.0, no_attrs(), 100, ctx)
+    let json = otlp_metrics_json(meter)
+    assert json.starts_with("{\"resourceMetrics\":[")
+    assert json.contains("\"name\":\"requests\"")
+    assert json.contains("\"sum\":{\"dataPoints\":[")
+    assert json.contains("\"aggregationTemporality\":2,\"isMonotonic\":true")
+    assert json.contains("\"isMonotonic\":false")
+    assert json.contains("\"gauge\":{\"dataPoints\":[")
+    assert json.contains("\"histogram\":{\"dataPoints\":[")
+    assert json.contains("\"count\":\"1\",\"sum\":30")
+    assert json.contains("\"bucketCounts\":[\"0\",\"1\",\"0\"]")
+    assert json.contains("\"explicitBounds\":[10.0,50.0]")
+    assert json.contains("\"exemplars\":[")
+    assert json.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")
+}
+
+test "otlp logs payload" {
+    let logger = Logger.new("svc", "1.0", severity_trace())
+    let ctx = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? SpanContext.invalid()
+    assert logger.warn("slow query", route_attrs(), 123, ctx)
+    let json = logger.export_json()
+    assert json.starts_with("{\"resourceLogs\":[")
+    assert json.contains("\"severityNumber\":13,\"severityText\":\"WARN\"")
+    assert json.contains("\"body\":{\"stringValue\":\"slow query\"}")
+    assert json.contains("\"timeUnixNano\":\"123\"")
+    assert json.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")
+    assert json.contains("\"flags\":1")
+}
+
+test "endpoint and headers" {
+    assert otlp_endpoint("http://localhost:4318", "traces") == "http://localhost:4318/v1/traces"
+    assert otlp_endpoint("http://localhost:4318///", "metrics") == "http://localhost:4318/v1/metrics"
+    assert otlp_endpoint("http://localhost:4318", "logs") == "http://localhost:4318/v1/logs"
+    assert otlp_endpoint("http://localhost:4318", "bogus") == ""
+    let plain = otlp_headers("")
+    assert plain.len() == 1
+    assert plain[0].name == "Content-Type"
+    let authed = otlp_headers("secret-key")
+    assert authed.len() == 2
+    assert authed[1].value == "Bearer secret-key"
+}
+
+test "json escaping" {
+    assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
+    assert json_str("x") == "\"x\""
+    assert attr_json(attr_str("k", "v")) == "{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}"
+    assert attr_json(attr_int("k", 0 - 5)) == "{\"key\":\"k\",\"value\":{\"intValue\":\"-5\"}}"
+}
+
+test "resource attributes" {
+    let r = Resource.new("api", "2.0")
+    assert (find_attr(r.attrs, "service.name") ?? attr_str("", "")).s == "api"
+    assert (find_attr(r.attrs, "service.version") ?? attr_str("", "")).s == "2.0"
+    r.with_attr(attr_str("deployment.environment", "prod"))
+    assert (find_attr(r.attrs, "deployment.environment") ?? attr_str("", "")).s == "prod"
+    let bare = Resource.new("api", "")
+    assert find_attr(bare.attrs, "service.version") is .None
+}
