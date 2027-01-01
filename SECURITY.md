@@ -7,7 +7,10 @@ This package follows the
 Where this file is stricter, this file wins for this package.
 
 Blood is early pre-alpha, and this package inherits that reality.
-This package uses no cryptography or TLS. Telemetry it formats can carry sensitive attribute values from your application; nothing here is audited or certified.
+This package uses no cryptography or TLS. Its transport speaks
+plain HTTP to a loopback collector only and fails closed for
+https rather than downgrading; do not point it at a collector you
+do not control. Telemetry it formats can carry sensitive attribute values from your application; nothing here is audited or certified.
 Do not treat a green test or lint result from this package as a
 security audit of your own code.
 
@@ -67,10 +70,10 @@ Targets for an independently maintained project, not an SLA:
 
 ## Declared surface
 
-- Capabilities (`caps`): none (`caps: []`; tests use `test_caps: [.Random]`)
+- Capabilities (`caps`): none (`caps: []`; tests use `test_caps: [.Random, .Net, .Clock, .Scheduler]` for the local mock collector)
 - FFI / native bridges: none
 - Dependencies: none (`deps: []`)
-- External services / data leaving the machine: none — it formats OTLP JSON; sending it anywhere is the caller's declared capability
+- External services / data leaving the machine: the optional transport POSTs OTLP JSON to a loopback collector under the caller's `std.sys.Net`/`std.sys.Clock` capability; https/remote sending remains the caller's own client
 
 Anything beyond this declared surface is a defect; report it as above.
 

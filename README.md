@@ -6,9 +6,12 @@ W3C context propagation. Part of
 [Bloodstack](https://github.com/0xLulzSec/bloodstack), the application
 layer for Blood Lang.
 
-No FFI, no dependencies, no I/O of its own: time is explicit (unix
-nanoseconds supplied by the caller) and the caller POSTs the JSON
-payloads built here to its collector.
+No FFI, no dependencies. Time is explicit (unix nanoseconds
+supplied by the caller). Payload builders perform no I/O; the
+optional transport (`OtlpExporter.send` / `BatchExporter`) POSTs
+OTLP/JSON over plain HTTP to a **loopback** collector only and
+fails closed for https (no TLS implementation here — see Scope
+and limits).
 
 **ID entropy:** trace/span IDs come from a ChaCha20 keystream
 generator. Production constructors draw a 256-bit key from OS entropy
@@ -71,7 +74,10 @@ let payload = tracer.export_json()   // OTLP/JSON for /v1/traces, drains the bat
 ```
 
 - Span kinds: `kind_internal/server/client/producer/consumer` (OTLP 1–5).
-- Typed attributes (`set_str/int/float/bool`), events, links,
+- Typed attributes (`set_str/int/float/bool` plus array forms
+  `set_str_array/int_array/float_array/bool_array`, exported as
+  OTLP `arrayValue`, capped at 128 elements / 4 KiB encoded,
+  sanitised element-wise), events, links,
   `record_error` (exception event + error status), status codes
   `status_unset/ok/error` (OK is final, per the OTel API spec).
 - Attribute/event/link limits (128 each) plus a cumulative
@@ -118,7 +124,8 @@ let payload = bloodstack_otel.otlp_metrics_json(meter)   // /v1/metrics
   histograms (`record_histogram`, OTel default bounds available).
 - Points are keyed by attribute set (order-insensitive, duplicates
   last-wins, length-prefixed identity so values cannot forge another
-  set's key); cumulative temporality. Cardinality is capped per
+  set's key); cumulative temporality by default, delta temporality
+  via `DeltaState` (below). Cardinality is capped per
   instrument (default 2000 points, `Meter.with_limits`): excess
   recordings aggregate into an `otel.metric.overflow=true` point
   instead of exploding backend series. The instrument cap is global
@@ -219,6 +226,8 @@ let outbound = bloodstack_otel.inject_all(propagated)  // baggage rides only wit
 
 ## Exporting to a collector
 
+Serialization (any collector, caller owns transport):
+
 ```blood
 let exporter = bloodstack_otel.OtlpExporter.new(
     "https://collector.example.com:4318", api_key)  // None: invalid base/key
@@ -228,15 +237,63 @@ let request = exporter.traces_request(mut tracer)   // Option<OtlpRequest>
 // metrics_request(meter) / logs_request(mut logger) likewise.
 ```
 
-`OtlpExporter` is serialization only: it binds a validated collector
-base and API key to the payload builders so endpoint, headers, and
-body cannot drift apart, and fails closed (`None`) on an invalid
-base or key — including a hand-built or mutated exporter, which is
-re-validated on every use. `OtlpExporter.new_public` additionally
-refuses private/loopback/metadata collectors for a base URL that is
-not fully trusted. Building a request sends nothing and drains
+Real transport to a local collector (loopback HTTP only), with
+batching and retry:
+
+```blood
+let exporter = bloodstack_otel.OtlpExporter.new(
+    "http://127.0.0.1:4318", "")  // local OTel Collector
+let batch = bloodstack_otel.BatchExporter.new(
+    exporter, bloodstack_otel.RetryPolicy.default(),
+    64,    // max queued requests
+    512,   // max spans/records per batch request
+    5000)  // flush interval ms (caller-timer hint)
+// On your timer / when batch.should_flush(tracer.pending(), now_ms):
+let result = provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    batch.flush_traces(mut tracer, now_ms)
+}
+// result.failed / items_remaining report honestly; unacked spans
+// stay buffered. flush_logs / flush_metrics /
+// flush_metrics_delta(mut delta_state, meter, now_ns, now_ms)
+// likewise; enqueue(req) + flush_queue(now_ms) queue pre-built
+// requests FIFO in a bounded queue (full = refused + counted).
+```
+
+`OtlpExporter` binds a validated collector base and API key to the
+payload builders so endpoint, headers, and body cannot drift
+apart, and fails closed (`None`) on an invalid base or key —
+including a hand-built or mutated exporter, which is re-validated
+on every use. `OtlpExporter.new_public` additionally refuses
+private/loopback/metadata collectors for a base URL that is not
+fully trusted. Building a request sends nothing and drains
 nothing (peek semantics). The lower-level `otlp_endpoint` /
 `otlp_headers_for` / `*_json` builders remain available.
+
+`send` / `flush_*` perform a real HTTP/1.1 POST, but **only to a
+loopback collector** (`localhost` / `127.0.0.1` / `[::1]`): this
+package has no TLS implementation, so an https base fails closed
+with zero attempts instead of downgrading to plaintext, and a
+hand-built request whose URL is not exactly this exporter's
+endpoint is refused (the API key cannot be redirected). Delivery
+means a 2xx response; 429/502/503/504 and transport failures
+retry with bounded exponential backoff (`RetryPolicy`, clamped at
+use, `Retry-After` honoured up to a 60s cap), other statuses —
+including redirects, never followed — fail permanently for that
+request. Batching is explicit: no background thread is spawned,
+the caller schedules `flush_*` (see `should_flush`), each batch
+acks exactly the prefix it covered, and a failure stops the flush
+with everything unacked still buffered/queued in order.
+
+Delta temporality: keep a `DeltaState`, build
+`exporter.metrics_delta_request(state, meter, now_ns)` (or
+`otlp_metrics_delta_json(state, meter, now_ns)`), POST it, and
+`state.commit(meter, now_ns)` only after success — the next delta
+then covers exactly the interval since the last commit
+(`aggregationTemporality: 1`, unchanged points omitted, monotonic
+resets reported at full value and counted, histogram interval
+min/max omitted as underivable, gauges passed through). A
+backwards `now_ns` fails closed. `flush_metrics_delta` does the
+send+commit ordering for you.
 
 `otlp_endpoint` returns `""` for an invalid base: `https` anywhere,
 `http` only to loopback (`localhost`/`127.0.0.1`/`[::1]`), and no
@@ -251,7 +308,8 @@ observable.
 
 Payloads use the OTLP protobuf-JSON mapping: `resourceSpans` /
 `resourceMetrics` / `resourceLogs`, 64-bit integers as strings, typed
-attribute values (`stringValue`/`intValue`/`doubleValue`/`boolValue`).
+attribute values (`stringValue`/`intValue`/`doubleValue`/`boolValue`/
+`arrayValue`).
 
 ## Security defaults
 
@@ -321,24 +379,26 @@ owner per instance or an external lock.
 
 ## Scope and limits
 
-This is the signal model + payload layer, not an SDK with background
-exporters: `OtlpExporter` only serializes ready-to-send requests;
-there is no network client, batching timer, or retry loop — the
-caller owns transport, scheduling, and delivery confirmation. Attribute values are scalar
-(string/int/double/bool); array-valued attributes are not supported yet.
-Metrics are cumulative only (no delta temporality or views). The
-seeded ID constructor is deterministic by design (tests/replays);
-production IDs need `from_os_entropy`/`from_entropy_bytes`.
+Signal model + payload layer + explicit batching/retry transport
+to a loopback collector. Honest limits: **no TLS** — https
+collectors are serialization-only (bring your own TLS client, or
+run a local collector that forwards upstream); **no background
+thread/timer** — the caller schedules flushes; no metric views;
+array attributes are homogeneous (string/int/double/bool elements,
+capped) with no nested/kvlist values; delta histogram min/max are
+omitted. The seeded ID constructor is deterministic by design
+(tests/replays); production IDs need
+`from_os_entropy`/`from_entropy_bytes`.
 
 ## Development
 
 ```bash
 blood check
-blood test --release    # 66 tests
+blood test --release    # 79 tests (incl. local mock-collector transport)
 cd examples && blood run     # demo: headers + traces/metrics/logs payloads
 ```
 
-Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.
+Requires Blood 0.0.29+. Blood is pre-alpha; APIs may change with the language.
 
 ## License
 

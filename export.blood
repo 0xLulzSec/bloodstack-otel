@@ -159,7 +159,22 @@ fn span_json(s: Span) -> str {
     out
 }
 
+// Payload plus prefix accounting for batch ack: `examined` spans
+// from the head of the input are either emitted or invalid-skipped,
+// so ack(examined) removes exactly what this payload covered and
+// leaves the byte-cap remainder queued. `emitted` is how many
+// spans actually rendered.
+pub struct OtlpCountedPayload {
+    pub body: str
+    pub examined: u64
+    pub emitted: u64
+}
+
 pub fn otlp_traces_json(resource: Resource, scope: Scope, spans: Vec<Span>) -> str {
+    otlp_traces_json_counted(resource, scope, spans).body
+}
+
+pub fn otlp_traces_json_counted(resource: Resource, scope: Scope, spans: Vec<Span>) -> OtlpCountedPayload {
     let out = "{\"resourceSpans\":[{\"resource\":${resource_json(resource)},\"scopeSpans\":[{\"scope\":${scope_json(scope)},\"spans\":["
     let i: u64 = 0
     let emitted: u64 = 0
@@ -181,7 +196,7 @@ pub fn otlp_traces_json(resource: Resource, scope: Scope, spans: Vec<Span>) -> s
         i = i + 1
     }
     out.push("]}]}]}")
-    out
+    OtlpCountedPayload { body: out, examined: i, emitted: emitted }
 }
 
 // Convenience: drain a tracer straight into a payload. Prefer the
@@ -284,7 +299,16 @@ fn hist_point_exportable(bounds: Vec<f64>, p: HistPoint) -> bool {
     total == p.count
 }
 
+pub fn aggregation_temporality_delta() -> u64 { 1 }
+pub fn aggregation_temporality_cumulative() -> u64 { 2 }
+
+// Cumulative payload (the default): every point reports its total
+// since start_ns with aggregationTemporality 2.
 pub fn otlp_metrics_json(m: Meter) -> str {
+    otlp_metrics_json_temporality(m, aggregation_temporality_cumulative())
+}
+
+fn otlp_metrics_json_temporality(m: Meter, temporality: u64) -> str {
     let metrics = Vec.new<str>()
     // Emitted points across the payload are capped by the meter's
     // total point budget (clamped), even for hand-built meters.
@@ -301,7 +325,7 @@ pub fn otlp_metrics_json(m: Meter) -> str {
         let kept = take_points(c.points, point_budget)
         point_budget = point_budget - kept.len()
         let remaining = max_export_payload_bytes() - bytes_used
-        let piece = "{\"name\":${json_str(c.name)},\"description\":${json_str(truncate_str(sanitize_text(c.description), 1024))},\"unit\":${json_str(if valid_unit(c.unit) { c.unit.clone() } else { "" })},\"sum\":{\"dataPoints\":${points_json(kept, m.allowed_keys, remaining)},\"aggregationTemporality\":2,\"isMonotonic\":${c.monotonic}}}"
+        let piece = "{\"name\":${json_str(c.name)},\"description\":${json_str(truncate_str(sanitize_text(c.description), 1024))},\"unit\":${json_str(if valid_unit(c.unit) { c.unit.clone() } else { "" })},\"sum\":{\"dataPoints\":${points_json(kept, m.allowed_keys, remaining)},\"aggregationTemporality\":${temporality},\"isMonotonic\":${c.monotonic}}}"
         if bytes_used + piece.len() + 1 > max_export_payload_bytes() { break }
         bytes_used = bytes_used + piece.len() + 1
         metrics.push(piece)
@@ -338,7 +362,13 @@ pub fn otlp_metrics_json(m: Meter) -> str {
             let p = h.points[i]
             i = i + 1
             if !hist_point_exportable(h.bounds, p) { continue }
-            let piece = "{\"attributes\":${attrs_json_for(signal_metric(), p.attrs, m.allowed_keys)},\"startTimeUnixNano\":\"${p.start_ns}\",\"timeUnixNano\":\"${p.time_ns}\",\"count\":\"${p.count}\",\"sum\":${json_f64(p.sum)},\"bucketCounts\":${u64_str_list_json(p.bucket_counts)},\"explicitBounds\":${f64_list_json(h.bounds)},\"min\":${json_f64(p.min)},\"max\":${json_f64(p.max)}"
+            let piece = "{\"attributes\":${attrs_json_for(signal_metric(), p.attrs, m.allowed_keys)},\"startTimeUnixNano\":\"${p.start_ns}\",\"timeUnixNano\":\"${p.time_ns}\",\"count\":\"${p.count}\",\"sum\":${json_f64(p.sum)},\"bucketCounts\":${u64_str_list_json(p.bucket_counts)},\"explicitBounds\":${f64_list_json(h.bounds)}"
+            if temporality == aggregation_temporality_cumulative() {
+                // Interval min/max cannot be derived from cumulative
+                // min/max, so delta points omit them (OTLP-optional)
+                // instead of reporting a wrong interval extreme.
+                piece.push(",\"min\":${json_f64(p.min)},\"max\":${json_f64(p.max)}")
+            }
             piece.push(exemplar_json(p.exemplar_trace_id, p.exemplar_span_id, p.exemplar_value, p.exemplar_time_ns))
             piece.push("}")
             if bytes_used + pts.len() + piece.len() + 256
@@ -349,7 +379,7 @@ pub fn otlp_metrics_json(m: Meter) -> str {
         }
         pts.push("]")
         if emitted_pts == 0 { continue }
-        let piece = "{\"name\":${json_str(h.name)},\"description\":${json_str(truncate_str(sanitize_text(h.description), 1024))},\"unit\":${json_str(if valid_unit(h.unit) { h.unit.clone() } else { "" })},\"histogram\":{\"dataPoints\":${pts},\"aggregationTemporality\":2}}"
+        let piece = "{\"name\":${json_str(h.name)},\"description\":${json_str(truncate_str(sanitize_text(h.description), 1024))},\"unit\":${json_str(if valid_unit(h.unit) { h.unit.clone() } else { "" })},\"histogram\":{\"dataPoints\":${pts},\"aggregationTemporality\":${temporality}}}"
         if bytes_used + piece.len() + 1 > max_export_payload_bytes() { break }
         bytes_used = bytes_used + piece.len() + 1
         metrics.push(piece)
@@ -359,6 +389,10 @@ pub fn otlp_metrics_json(m: Meter) -> str {
 }
 
 pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>) -> str {
+    otlp_logs_json_counted(resource, scope, records).body
+}
+
+pub fn otlp_logs_json_counted(resource: Resource, scope: Scope, records: Vec<LogRecord>) -> OtlpCountedPayload {
     let out = "{\"resourceLogs\":[{\"resource\":${resource_json(resource)},\"scopeLogs\":[{\"scope\":${scope_json(scope)},\"logRecords\":["
     let i: u64 = 0
     let emitted: u64 = 0
@@ -380,8 +414,10 @@ pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>)
         }
         piece.push("}")
         // Byte ceiling (OTEL-01): stop before the payload exceeds
-        // it; remaining records stay for the next batch.
+        // it; remaining records stay for the next batch. This
+        // record was not covered, so examined excludes it.
         if out.len() + piece.len() + 64 > max_export_payload_bytes() {
+            i = i - 1
             break
         }
         if emitted > 0 { out.push(",") }
@@ -389,7 +425,7 @@ pub fn otlp_logs_json(resource: Resource, scope: Scope, records: Vec<LogRecord>)
         emitted = emitted + 1
     }
     out.push("]}]}]}")
-    out
+    OtlpCountedPayload { body: out, examined: i, emitted: emitted }
 }
 
 // Drains before the POST; prefer peek_json -> POST -> ack(count).
@@ -839,4 +875,246 @@ pub fn OtlpExporter.metrics_request(e: OtlpExporter, m: Meter) -> Option<OtlpReq
 // like traces_request: ack on the logger after a successful POST.
 pub fn OtlpExporter.logs_request(e: OtlpExporter, mut l: Logger) -> Option<OtlpRequest> {
     otlp_request(e, "logs", l.peek_json())
+}
+
+
+// ---------- delta temporality ----------
+
+// Delta aggregation state: the last successfully exported meter
+// snapshot plus its export time. Delta payloads report only the
+// change since that snapshot (aggregationTemporality 1, start =
+// previous export time); points with no change are omitted.
+// Two-phase like peek/ack: build the payload with
+// otlp_metrics_delta_json / metrics_delta_request, POST it, and
+// only then commit — a failed POST advances nothing, so the next
+// delta still covers the whole interval. A monotonic point whose
+// value went backwards (process restart / series reset) reports
+// its full current value from its own start_ns and counts as a
+// reset on commit. Gauges have no temporality and pass through.
+pub struct DeltaState {
+    pub baseline: Meter
+    pub last_export_ns: u64
+    pub has_baseline: bool
+    pub exports: u64
+    pub resets: u64
+}
+
+pub fn DeltaState.new() -> DeltaState {
+    DeltaState {
+        baseline: Meter.new("unknown_service", ""),
+        last_export_ns: 0,
+        has_baseline: false,
+        exports: 0,
+        resets: 0,
+    }
+}
+
+fn delta_baseline_point(state: DeltaState, name: str, key: str) -> Option<MetricPoint> {
+    if !state.has_baseline { return .None }
+    for c in state.baseline.counters {
+        if c.name == name {
+            for p in c.points {
+                if p.key == key { return .Some(p.clone()) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+fn delta_baseline_bounds(state: DeltaState, name: str) -> Option<Vec<f64>> {
+    if !state.has_baseline { return .None }
+    for h in state.baseline.histograms {
+        if h.name == name { return .Some(h.bounds.clone()) }
+    }
+    .None
+}
+
+fn delta_baseline_hist(state: DeltaState, name: str, key: str) -> Option<HistPoint> {
+    if !state.has_baseline { return .None }
+    for h in state.baseline.histograms {
+        if h.name == name {
+            for p in h.points {
+                if p.key == key { return .Some(p.clone()) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+// Monotonic/histogram points that reset against the baseline.
+pub fn delta_reset_count(state: DeltaState, m: Meter) -> u64 {
+    if !state.has_baseline { return 0 }
+    let resets: u64 = 0
+    for c in m.counters {
+        if !c.monotonic { continue }
+        for p in c.points {
+            let base = delta_baseline_point(state, c.name, p.key)
+            if base is .Some(b) && finite(p.value) && finite(b.value)
+                && p.value < b.value {
+                resets = resets + 1
+            }
+        }
+    }
+    for h in m.histograms {
+        for p in h.points {
+            let base = delta_baseline_hist(state, h.name, p.key)
+            if base is .Some(b) && p.count < b.count {
+                resets = resets + 1
+            }
+        }
+    }
+    resets
+}
+
+fn delta_meter(state: DeltaState, m: Meter) -> Meter {
+    let out = m.clone()
+    let ci: u64 = 0
+    loop {
+        if ci >= out.counters.len() { break }
+        let kept = Vec.new<MetricPoint>()
+        for p in out.counters[ci].points {
+            if !finite(p.value) { continue }
+            let base = delta_baseline_point(
+                state, out.counters[ci].name, p.key)
+            let dp = p.clone()
+            if base is .Some(b) {
+                if !finite(b.value) { continue }
+                if out.counters[ci].monotonic && p.value < b.value {
+                    // Reset: full value since the point's own start.
+                    dp.start_ns = p.start_ns
+                } else {
+                    dp.value = p.value - b.value
+                    dp.start_ns = state.last_export_ns
+                }
+                if dp.value == 0.0 { continue }
+            }
+            if dp.start_ns > dp.time_ns { dp.start_ns = dp.time_ns }
+            if state.has_baseline
+                && dp.exemplar_time_ns <= state.last_export_ns {
+                dp.exemplar_trace_id = ""
+                dp.exemplar_span_id = ""
+                dp.exemplar_value = 0.0
+                dp.exemplar_time_ns = 0
+            }
+            kept.push(dp)
+        }
+        out.counters[ci].points = kept
+        ci = ci + 1
+    }
+    let hi: u64 = 0
+    loop {
+        if hi >= out.histograms.len() { break }
+        let kept = Vec.new<HistPoint>()
+        for p in out.histograms[hi].points {
+            if !finite(p.sum) { continue }
+            let base = delta_baseline_hist(
+                state, out.histograms[hi].name, p.key)
+            let dp = p.clone()
+            if base is .Some(b) {
+                // Changed explicit bounds make bucket deltas
+                // meaningless: report the full point as a reset.
+                let base_bounds = delta_baseline_bounds(
+                    state, out.histograms[hi].name) ?? Vec.new<f64>()
+                let bounds_changed = base_bounds.len()
+                    != out.histograms[hi].bounds.len()
+                let bi2: u64 = 0
+                loop {
+                    if bounds_changed
+                        || bi2 >= base_bounds.len() { break }
+                    if base_bounds[bi2] != out.histograms[hi].bounds[bi2] {
+                        bounds_changed = true
+                    }
+                    bi2 = bi2 + 1
+                }
+                let reset = bounds_changed || p.count < b.count
+                    || p.bucket_counts.len() != b.bucket_counts.len()
+                    || !finite(b.sum) || p.sum < b.sum
+                if reset {
+                    dp.start_ns = p.start_ns
+                } else {
+                    let buckets = Vec.new<u64>()
+                    let bad = false
+                    let bi: u64 = 0
+                    loop {
+                        if bi >= p.bucket_counts.len() { break }
+                        if p.bucket_counts[bi] < b.bucket_counts[bi] {
+                            bad = true
+                            break
+                        }
+                        buckets.push(
+                            p.bucket_counts[bi] - b.bucket_counts[bi])
+                        bi = bi + 1
+                    }
+                    if bad {
+                        // Bucket went backwards without a count
+                        // reset: inconsistent hand-built point,
+                        // omit it rather than render a forged delta.
+                        continue
+                    }
+                    dp.count = p.count - b.count
+                    dp.sum = p.sum - b.sum
+                    dp.bucket_counts = buckets
+                    dp.start_ns = state.last_export_ns
+                }
+                if dp.count == 0 { continue }
+            }
+            if dp.count == 0 { continue }
+            if dp.start_ns > dp.time_ns { dp.start_ns = dp.time_ns }
+            if state.has_baseline
+                && dp.exemplar_time_ns <= state.last_export_ns {
+                dp.exemplar_trace_id = ""
+                dp.exemplar_span_id = ""
+                dp.exemplar_value = 0.0
+                dp.exemplar_time_ns = 0
+            }
+            kept.push(dp)
+        }
+        out.histograms[hi].points = kept
+        hi = hi + 1
+    }
+    out
+}
+
+// Delta payload for the interval since the last commit. Peek
+// semantics: state is not advanced. None when now_ns goes
+// backwards past the last export (a rewound clock must not mint a
+// negative interval) or the meter is implausibly large.
+pub fn otlp_metrics_delta_json(state: DeltaState, m: Meter, now_ns: u64) -> Option<str> {
+    if state.has_baseline && now_ns < state.last_export_ns {
+        return .None
+    }
+    if m.total_points() > 1000000 { return .None }
+    .Some(otlp_metrics_json_temporality(
+        delta_meter(state, m), aggregation_temporality_delta()))
+}
+
+// Advance the baseline after a successful delta export. False
+// (nothing advanced) on a backwards now_ns or an oversized meter.
+pub fn DeltaState.commit(mut state: DeltaState, m: Meter, now_ns: u64) -> bool {
+    if state.has_baseline && now_ns < state.last_export_ns {
+        return false
+    }
+    if m.total_points() > 1000000
+        || m.total_instruments() > 100000 {
+        return false
+    }
+    state.resets = state.resets + delta_reset_count(state, m)
+    state.baseline = m.clone()
+    state.last_export_ns = now_ns
+    state.has_baseline = true
+    state.exports = state.exports + 1
+    true
+}
+
+// Delta metrics request (peek): commit the DeltaState only after
+// the POST succeeds. None on invalid exporter config or a
+// backwards now_ns.
+pub fn OtlpExporter.metrics_delta_request(e: OtlpExporter, state: DeltaState, m: Meter, now_ns: u64) -> Option<OtlpRequest> {
+    let body = match otlp_metrics_delta_json(state, m, now_ns) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    otlp_request(e, "metrics", body)
 }

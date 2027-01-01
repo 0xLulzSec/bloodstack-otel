@@ -12,8 +12,13 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         return
     }
     let tracer = maybe_tracer ?? Tracer.new("checkout", "1.2.0", 42, 1000)
+    let _ = tracer.allow_attr_key("app.tags")
     let root = tracer.start_root("POST /checkout", kind_server(), t0)
     root.set_str("http.request.method", "POST")
+    let tags = Vec.new<str>()
+    tags.push("checkout")
+    tags.push("priority")
+    root.set_str_array("app.tags", tags)
     root.set_int("http.response.status_code", 200)
     let child = tracer.start_child(root.context, "db.query", kind_client(), t0 + 1000000)
     child.set_str("db.system", "postgresql")
@@ -35,9 +40,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         std.sys.Stdio.write_out("${h.name}: ${h.value}\n")?
     }
     // Exporter: serializes one ready-to-send request per signal
-    // (url + headers + OTLP/JSON body). It performs no I/O; the
-    // caller POSTs each request with its own HTTP client, then
-    // acks the peeked batch. Here we just print.
+    // (url + headers + OTLP/JSON body). Here we just print; against
+    // a local collector, BatchExporter.flush_traces/logs/metrics
+    // would POST these with batching + retry and ack on success.
     let exporter = OtlpExporter.new("http://localhost:4318/", "")
     if exporter is .None {
         std.sys.Stdio.eprintln("invalid collector base")
@@ -54,6 +59,16 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let metrics_req = exp.metrics_request(meter)
     if metrics_req is .Some(req) {
         std.sys.Stdio.write_out("POST ${req.url}\n")?
+        std.sys.Stdio.write_out("${req.body}\n")?
+    }
+    // Delta temporality: same meter as an interval payload. In a
+    // real loop, commit the DeltaState only after the POST (or use
+    // BatchExporter.flush_metrics_delta against a local collector,
+    // which sends + commits in the right order).
+    let delta_state = DeltaState.new()
+    let delta_req = exp.metrics_delta_request(delta_state, meter, t0 + 10000000)
+    if delta_req is .Some(req) {
+        std.sys.Stdio.write_out("POST ${req.url} (delta)\n")?
         std.sys.Stdio.write_out("${req.body}\n")?
     }
     let logs_req = exp.logs_request(mut logger)

@@ -301,6 +301,27 @@ pub fn log_json(r: LogRecord) -> str {
         if a.kind == 1 { out.push("${a.i}") }
         else if a.kind == 2 { out.push(json_f64(a.f)) }
         else if a.kind == 3 { out.push("${a.b}") }
+        else if attr_is_array(a) {
+            let elems = attr_array_decode(a.s) ?? Vec.new<str>()
+            out.push("[")
+            let i: u64 = 0
+            loop {
+                if i >= elems.len() { break }
+                if i > 0 { out.push(",") }
+                if a.kind == 5 { out.push(elems[i]) }
+                else if a.kind == 6 {
+                    let v = match try std.num.parse_f64(elems[i]) {
+                        .Ok(x) => x,
+                        .Err(_) => 0.0,
+                    }
+                    out.push(json_f64(v))
+                }
+                else if a.kind == 7 { out.push(elems[i]) }
+                else { out.push(json_str(elems[i])) }
+                i = i + 1
+            }
+            out.push("]")
+        }
         else { out.push(json_str(a.s)) }
     }
     out.push("}")

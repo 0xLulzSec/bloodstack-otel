@@ -1,0 +1,491 @@
+namespace bloodstack_otel
+
+// Honest-limit lane tests: array attributes, delta temporality,
+// batching/retry, and the real loopback HTTP transport against a
+// scripted mock collector (forked task, real sockets, named
+// checks, 15s deadline per exchange — no retry/skip in tests).
+
+test "array attributes export as otlp arrayValue" {
+    let entries = Vec.new<str>()
+    entries.push("app.tags")
+    entries.push("app.codes")
+    entries.push("app.ratios")
+    entries.push("app.flags")
+    let tags = Vec.new<str>()
+    tags.push("blue")
+    tags.push("green;with:separators")
+    let codes = Vec.new<i64>()
+    codes.push(200)
+    codes.push(-7)
+    let ratios = Vec.new<f64>()
+    ratios.push(1.5)
+    ratios.push(2.0)
+    let flags = Vec.new<bool>()
+    flags.push(true)
+    flags.push(false)
+    let attrs = Vec.new<Attr>()
+    attrs.push(attr_str_array("app.tags", tags))
+    attrs.push(attr_int_array("app.codes", codes))
+    attrs.push(attr_float_array("app.ratios", ratios))
+    attrs.push(attr_bool_array("app.flags", flags))
+    let json = attrs_json_for(signal_trace(), attrs, entries)
+    assert json.contains("\"arrayValue\":{\"values\":[{\"stringValue\":\"blue\"},{\"stringValue\":\"green;with:separators\"}]}")
+    assert json.contains("{\"intValue\":\"200\"},{\"intValue\":\"-7\"}")
+    assert json.contains("{\"doubleValue\":1.5}")
+    assert json.contains("{\"boolValue\":true},{\"boolValue\":false}")
+    // Typed getters round-trip the sanitised elements.
+    let got_tags = attrs[0].str_array_values() ?? Vec.new<str>()
+    assert got_tags.len() == 2 && got_tags[1] == "green;with:separators"
+    let got_codes = attrs[1].int_array_values() ?? Vec.new<i64>()
+    assert got_codes.len() == 2 && got_codes[0] == 200 && got_codes[1] == -7
+    assert attr_array_len(attrs[2]) is .Some(2)
+    assert attr_is_array(attrs[3])
+    assert !attr_is_array(attr_str("app.tags", "blue"))
+    assert attrs[0].int_array_values() is .None
+    // Empty array is a valid empty arrayValue.
+    let empty = Vec.new<Attr>()
+    empty.push(attr_str_array("app.tags", Vec.new<str>()))
+    assert attrs_json_for(signal_trace(), empty, entries)
+        .contains("\"arrayValue\":{\"values\":[]}")
+    // Span setter + full traces payload.
+    let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+    assert tracer.allow_attr_key("app.tags")
+    let span = tracer.start_root("op", kind_internal(), 0)
+    span.set_str_array("app.tags", tags)
+    assert tracer.finish(span, 1)
+    assert tracer.peek_json().contains("\"arrayValue\"")
+    // log_json renders a typed JSON array.
+    let logger = Logger.new("svc", "1.0", severity_trace())
+    assert logger.allow_attr_key("app.codes")
+    let lattrs = Vec.new<Attr>()
+    lattrs.push(attr_int_array("app.codes", codes))
+    assert logger.info("hello", lattrs, 0, SpanContext.invalid())
+    let recs = logger.peek()
+    assert log_json(recs[0]).contains("\"app.codes\":[200,-7]")
+}
+
+test "array attributes fail closed" {
+    // Sensitive key: wholesale redaction, elements never export.
+    let secret = Vec.new<str>()
+    secret.push("hunter2-secret")
+    let a = attr_str_array("password", secret)
+    assert a.kind == 0 && a.s == "[REDACTED]"
+    assert !attr_json(a).contains("hunter2")
+    // Non-allowlisted key redacts at export even when constructed.
+    let custom = Vec.new<Attr>()
+    custom.push(attr_str_array("custom.tags", secret))
+    assert !attrs_json(custom).contains("hunter2")
+    // String elements pass the credential scan.
+    let creds = Vec.new<str>()
+    creds.push("Bearer abcdefghijklmnopqrstuvwxyz0123456789")
+    let entries = Vec.new<str>()
+    entries.push("app.notes")
+    let notes = Vec.new<Attr>()
+    notes.push(attr_str_array("app.notes", creds))
+    assert !attrs_json_for(signal_trace(), notes, entries)
+        .contains("abcdefghijklmnopqrstuvwxyz")
+    // Malformed hand-built encodings redact, never raw-export.
+    let raw = Vec.new<Attr>()
+    raw.push(Attr { key: "app.tags", kind: 4, s: "99:short;", i: 0, f: 0.0, b: false })
+    raw.push(Attr { key: "app.codes", kind: 5, s: "3:01x;", i: 0, f: 0.0, b: false })
+    raw.push(Attr { key: "app.flags", kind: 7, s: "3:yes;", i: 0, f: 0.0, b: false })
+    let allow = Vec.new<str>()
+    allow.push("app.tags")
+    allow.push("app.codes")
+    allow.push("app.flags")
+    let json = attrs_json_for(signal_trace(), raw, allow)
+    assert json.contains("[REDACTED]")
+    assert !json.contains("short") && !json.contains("01x")
+    // Non-finite double elements are dropped, finite ones kept.
+    let vals = Vec.new<f64>()
+    vals.push(1.0)
+    vals.push(0.0 / 0.0)
+    vals.push(3.0)
+    let kept = attr_float_array("app.ratios", vals)
+        .float_array_values() ?? Vec.new<f64>()
+    assert kept.len() == 2 && kept[0] == 1.0 && kept[1] == 3.0
+    // Element cap: 200 in, at most max_attr_array_len kept.
+    let many = Vec.new<i64>()
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        many.push(i.to_i64())
+        i = i + 1
+    }
+    let capped = attr_int_array("app.codes", many)
+    assert (attr_array_len(capped) ?? 0) == max_attr_array_len()
+    // Identity: array never collides with a scalar string holding
+    // the same encoding bytes; element order matters.
+    let one = Vec.new<Attr>()
+    one.push(attr_str_array("app.tags", secret))
+    let scalar = Vec.new<Attr>()
+    scalar.push(attr_str("app.tags", one[0].s))
+    assert attrs_key(one) != attrs_key(scalar)
+    // Metric series identity uses array elements.
+    let meter = Meter.new("svc", "")
+    assert meter.allow_attr_key("app.tags")
+    let m1 = Vec.new<Attr>()
+    m1.push(attr_str_array("app.tags", secret))
+    assert meter.add("jobs", "d", "{job}", 1.0, m1, 0)
+    assert meter.add("jobs", "d", "{job}", 2.0, m1, 1)
+    assert (meter.counter_value("jobs", m1) ?? 0.0) == 3.0
+}
+
+test "delta temporality peek commit reset" {
+    let meter = Meter.new("svc", "1.0")
+    assert meter.add("requests", "d", "{request}", 5.0, no_attrs(), 100)
+    assert meter.record_histogram("latency", "d", "ms", default_bounds(), 10.0, no_attrs(), 100)
+    assert meter.record_gauge("depth", "d", "{item}", 7.0, no_attrs(), 100)
+    let state = DeltaState.new()
+    // First delta export = full values, temporality 1, no commit yet.
+    let first = otlp_metrics_delta_json(state, meter, 1000) ?? ""
+    assert first.contains("\"aggregationTemporality\":1")
+    assert !first.contains("\"aggregationTemporality\":2")
+    assert first.contains("\"asDouble\":5")
+    assert first.contains("\"count\":\"1\"")
+    // Histogram delta omits min/max (not derivable for an interval).
+    assert !first.contains("\"min\":")
+    // Peek does not advance: same payload again.
+    assert (otlp_metrics_delta_json(state, meter, 1000) ?? "") == first
+    assert state.exports == 0
+    assert state.commit(meter, 1000)
+    // No change: counter/histogram points omitted, gauge passes.
+    let idle = otlp_metrics_delta_json(state, meter, 2000) ?? ""
+    assert !idle.contains("\"name\":\"requests\"")
+    assert !idle.contains("\"name\":\"latency\"")
+    assert idle.contains("\"name\":\"depth\"")
+    // Interval change only, start = previous export time.
+    assert meter.add("requests", "d", "{request}", 3.0, no_attrs(), 2500)
+    assert meter.record_histogram("latency", "d", "ms", default_bounds(), 30.0, no_attrs(), 2500)
+    let second = otlp_metrics_delta_json(state, meter, 3000) ?? ""
+    assert second.contains("\"asDouble\":3")
+    assert second.contains("\"startTimeUnixNano\":\"1000\"")
+    assert second.contains("\"count\":\"1\"")
+    assert second.contains("\"sum\":30")
+    assert state.commit(meter, 3000)
+    // Backwards clock fails closed, state untouched.
+    assert otlp_metrics_delta_json(state, meter, 2999) is .None
+    assert !state.commit(meter, 2999)
+    assert state.exports == 2
+    // Reset: a fresh meter with a lower monotonic value reports
+    // the full value and counts the reset on commit.
+    let restarted = Meter.new("svc", "1.0")
+    assert restarted.add("requests", "d", "{request}", 2.0, no_attrs(), 4000)
+    assert delta_reset_count(state, restarted) == 1
+    let third = otlp_metrics_delta_json(state, restarted, 5000) ?? ""
+    assert third.contains("\"asDouble\":2")
+    assert state.commit(restarted, 5000)
+    assert state.resets == 1
+    // Cumulative export is unchanged.
+    let cumulative = otlp_metrics_json(meter)
+    assert cumulative.contains("\"aggregationTemporality\":2")
+    assert cumulative.contains("\"asDouble\":8")
+    assert cumulative.contains("\"min\":")
+}
+
+test "retry policy and response parser fail closed" {
+    let policy = RetryPolicy {
+        max_attempts: 99, initial_backoff_ms: 100,
+        max_backoff_ms: 250, timeout_ms: 0,
+    }
+    assert retry_backoff_ms(policy, 1) == 100
+    assert retry_backoff_ms(policy, 2) == 200
+    assert retry_backoff_ms(policy, 3) == 250
+    assert retry_backoff_ms(policy, 8) == 250
+    assert otlp_status_retryable(429) && otlp_status_retryable(503)
+    assert !otlp_status_retryable(400) && !otlp_status_retryable(301)
+    assert otlp_status_delivered(200) && otlp_status_delivered(202)
+    assert !otlp_status_delivered(204) == false
+    let ok = otlp_parse_http_response(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        ?? OtlpHttpResponse { status: 0, retry_after_ms: 0, body_len: 0 }
+    assert ok.status == 200 && ok.body_len == 2
+    let limited = otlp_parse_http_response(
+        "HTTP/1.1 429 Too Many\r\nRetry-After: 3\r\nContent-Length: 0\r\n\r\n")
+        ?? OtlpHttpResponse { status: 0, retry_after_ms: 0, body_len: 0 }
+    assert limited.status == 429 && limited.retry_after_ms == 3000
+    assert otlp_parse_http_response("garbage\r\n\r\n") is .None
+    assert otlp_parse_http_response("HTTP/1.1 999 Nope\r\n\r\n") is .None
+    assert otlp_parse_http_response("HTTP/1.1 200 OK\n\n{}") is .None
+    assert otlp_parse_http_response("HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n") is .None
+    // Loopback target parsing: https and remote fail closed.
+    assert otlp_loopback_target("http://127.0.0.1:4318/v1/traces") is .Some(_)
+    assert otlp_loopback_target("http://localhost/v1/logs") is .Some(_)
+    assert otlp_loopback_target("http://[::1]:4318/v1/metrics") is .Some(_)
+    assert otlp_loopback_target("https://127.0.0.1:4318/v1/traces") is .None
+    assert otlp_loopback_target("http://collector.example.com/v1/traces") is .None
+    assert otlp_loopback_target("http://127.0.0.1:99999/v1/traces") is .None
+}
+
+test "batch queue bounds and should_flush" {
+    let exporter = OtlpExporter.new("http://127.0.0.1:4318", "")
+        ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+    let batch = BatchExporter.new(exporter, RetryPolicy.default(), 2, 2, 1000)
+        ?? BatchExporter {
+            exporter: exporter.clone(), policy: RetryPolicy.default(),
+            queue: Vec.new<OtlpRequest>(), max_queue: 0, max_batch: 0,
+            flush_interval_ms: 0, last_flush_ms: 0, enqueued: 0,
+            dropped_queue_full: 0, rejected_invalid: 0,
+            sent_requests: 0, failed_requests: 0,
+        }
+    let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+    let span = tracer.start_root("op", kind_internal(), 0)
+    assert tracer.finish(span, 1)
+    let req = exporter.traces_request(mut tracer)
+        ?? OtlpRequest { signal: "".clone(), url: "".clone(), headers: Vec.new<Header>(), body: "".clone() }
+    assert batch.enqueue(req)
+    assert batch.enqueue(req)
+    // Bounded queue: third is refused and counted, none evicted.
+    assert !batch.enqueue(req)
+    assert batch.dropped_queue_full == 1
+    assert batch.pending() == 2
+    // A request for another endpoint cannot enter the queue.
+    let foreign = OtlpRequest {
+        signal: "traces".clone(),
+        url: "http://127.0.0.1:9999/v1/traces".clone(),
+        headers: Vec.new<Header>(), body: "{}".clone(),
+    }
+    assert !batch.enqueue(foreign)
+    assert batch.rejected_invalid == 1
+    // https exporter requests are not sendable here (no TLS).
+    let secure = OtlpExporter.new("https://collector.example.com", "k")
+        ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+    let secure_batch = BatchExporter.new(secure, RetryPolicy.default(), 2, 2, 0)
+    assert secure_batch is .Some(_)
+    assert batch.should_flush(2, 0)
+    assert !batch.should_flush(1, 500)
+    assert batch.should_flush(1, 1000)
+    assert !batch.should_flush(0, 5000)
+    assert BatchExporter.new(exporter, RetryPolicy.default(), 0, 2, 0) is .None
+    assert BatchExporter.new(exporter, RetryPolicy.default(), 2, 0, 0) is .None
+}
+
+// ---------- mock collector ----------
+
+fn mock_read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buffer = Vec.new<u8>()
+    loop {
+        if buffer.len() > 1048576 { break }
+        let text = otlp_bytes_to_str(buffer.clone())
+        let head_end = (try text.find("\r\n\r\n")).ok() ?? text.len()
+        if head_end < text.len() {
+            let head = ascii_lower(text[0..head_end].clone())
+            let marker = "content-length:"
+            let at = (try head.find(marker)).ok() ?? head.len()
+            if at < head.len() {
+                let rest = head[at + marker.len()..head.len()].trim()
+                let digits = ""
+                let i: u64 = 0
+                loop {
+                    if i >= rest.len() { break }
+                    let c = rest.byte(i)
+                    if c < 48 || c > 57 { break }
+                    digits = "${digits}${c - 48}"
+                    i = i + 1
+                }
+                let want: Option<u64> = try std.num.parse_u64(digits)
+                if text.len() >= head_end + 4 + (want ?? 0) { break }
+            } else { break }
+        }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? }
+            catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        for b in chunk.into_vec() { buffer.push(b) }
+    }
+    otlp_bytes_to_str(buffer)
+}
+
+fn mock_collector(listener: std.os.Fd, statuses: Vec<u64>) -> str
+    needs { std.sys.Net }
+{
+    let summary = ""
+    let idx: u64 = 0
+    loop {
+        if idx >= statuses.len() { break }
+        let conn = match try std.sys.Net.accept(listener) {
+            .Ok(fd) => fd,
+            .Err(_) => return "${summary}FAIL:accept;",
+        }
+        let req = mock_read_request(conn)
+        let first_line = req.split("\r\n")[0]
+        summary = "${summary}req:${first_line};"
+        if req.contains("resourceSpans") { summary = "${summary}body:spans;" }
+        if req.contains("resourceLogs") { summary = "${summary}body:logs;" }
+        if req.contains("resourceMetrics") { summary = "${summary}body:metrics;" }
+        if req.contains("\"aggregationTemporality\":1") {
+            summary = "${summary}body:delta;"
+        }
+        let status = statuses[idx]
+        let resp = "HTTP/1.1 ${status} Mock\r\nContent-Length: 2\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{}"
+        let sent: bool = try {
+            std.sys.Net.send(conn, std.bytes.of_str(resp))?; true
+        } catch { std.sys.IoError { .. } => false }
+        if !sent { summary = "${summary}FAIL:send;" }
+        std.sys.Net.close_quiet(move conn)
+        idx = idx + 1
+    }
+    summary
+}
+
+fn mock_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 3, initial_backoff_ms: 1,
+        max_backoff_ms: 2, timeout_ms: 3000,
+    }
+}
+
+fn run_mock_retry_test() -> str
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let statuses = Vec.new<u64>()
+        statuses.push(503)
+        statuses.push(200)
+        let mock = fork { mock_collector(listener, statuses) }
+        let exporter = OtlpExporter.new("http://127.0.0.1:${port}", "")
+            ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+        let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+        let span = tracer.start_root("op", kind_internal(), 0)
+        let _ = tracer.finish(span, 1)
+        let req = exporter.traces_request(mut tracer)
+            ?? OtlpRequest { signal: "".clone(), url: "".clone(), headers: Vec.new<Header>(), body: "".clone() }
+        let result = exporter.send(req, mock_policy())
+        let client = if result.delivered && result.attempts == 2
+            && result.status == 200 {
+            "ok:retry-delivered;"
+        } else { "FAIL:retry-${result.status}-${result.attempts};" }
+        let mock_summary = std.tasks.Task.join_ok(move mock)
+        summaries = "client[${client}]mock[${mock_summary}]"
+    }
+    summaries
+}
+
+test "otlp transport retries against local mock collector" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let summaries = try {
+            with_timeout(std.time.seconds(15)) { run_mock_retry_test() }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-mock-retry;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:retry-delivered")
+        assert summaries.contains("req:POST /v1/traces HTTP/1.1")
+        assert summaries.contains("body:spans")
+    }
+}
+
+fn run_mock_batch_test() -> str
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        // 2 trace batches (3 spans, max_batch 2), then a 400 for
+        // logs (no retry), then 2 delta metric flushes.
+        let statuses = Vec.new<u64>()
+        statuses.push(200)
+        statuses.push(200)
+        statuses.push(400)
+        statuses.push(200)
+        statuses.push(200)
+        let mock = fork { mock_collector(listener, statuses) }
+        let exporter = OtlpExporter.new("http://127.0.0.1:${port}", "")
+            ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+        let batch = BatchExporter.new(exporter, mock_policy(), 8, 2, 1000)
+            ?? BatchExporter {
+                exporter: exporter.clone(), policy: mock_policy(),
+                queue: Vec.new<OtlpRequest>(), max_queue: 8, max_batch: 2,
+                flush_interval_ms: 1000, last_flush_ms: 0, enqueued: 0,
+                dropped_queue_full: 0, rejected_invalid: 0,
+                sent_requests: 0, failed_requests: 0,
+            }
+        let client = ""
+        let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+        let i: u64 = 0
+        loop {
+            if i >= 3 { break }
+            let span = tracer.start_root("op${i}", kind_internal(), i * 10)
+            let _ = tracer.finish(span, i * 10 + 1)
+            i = i + 1
+        }
+        let flushed = batch.flush_traces(mut tracer, 1000)
+        client = if !flushed.failed && flushed.requests_delivered == 2
+            && flushed.items_delivered == 3
+            && flushed.items_remaining == 0 && tracer.pending() == 0 {
+            "${client}ok:batch-traces;"
+        } else { "${client}FAIL:batch-traces;" }
+        // 400 is permanent: one attempt, record stays buffered.
+        let logger = Logger.new("svc", "1.0", severity_trace())
+        let _ = logger.info("hello mock", no_attrs(), 0, SpanContext.invalid())
+        let log_flush = batch.flush_logs(mut logger, 2000)
+        client = if log_flush.failed && log_flush.last_status == 400
+            && log_flush.requests_attempted == 1
+            && logger.pending() == 1 {
+            "${client}ok:logs-preserved;"
+        } else { "${client}FAIL:logs-preserved;" }
+        // Delta flush commits only after 2xx, twice.
+        let meter = Meter.new("svc", "1.0")
+        let _ = meter.add("requests", "d", "{request}", 5.0, no_attrs(), 100)
+        let state = DeltaState.new()
+        let d1 = batch.flush_metrics_delta(mut state, meter, 1000, 3000)
+        let _ = meter.add("requests", "d", "{request}", 3.0, no_attrs(), 2500)
+        let d2 = batch.flush_metrics_delta(mut state, meter, 3000, 4000)
+        client = if !d1.failed && !d2.failed && state.exports == 2
+            && batch.sent_requests == 4 && batch.failed_requests == 1 {
+            "${client}ok:delta-flush;"
+        } else { "${client}FAIL:delta-flush;" }
+        let mock_summary = std.tasks.Task.join_ok(move mock)
+        summaries = "client[${client}]mock[${mock_summary}]"
+    }
+    summaries
+}
+
+test "batch exporter flushes against local mock collector" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let summaries = try {
+            with_timeout(std.time.seconds(15)) { run_mock_batch_test() }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-mock-batch;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:batch-traces")
+        assert summaries.contains("ok:logs-preserved")
+        assert summaries.contains("ok:delta-flush")
+        assert summaries.contains("body:logs")
+        assert summaries.contains("body:delta")
+    }
+}
+
+test "https send fails closed without transport" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let exporter = OtlpExporter.new("https://collector.example.com:4318", "k")
+            ?? OtlpExporter { base: "".clone(), api_key: "".clone(), public_only: false }
+        let tracer = Tracer.new("svc", "1.0", 123456789, 1000)
+        let span = tracer.start_root("op", kind_internal(), 0)
+        assert tracer.finish(span, 1)
+        let req = exporter.traces_request(mut tracer)
+            ?? OtlpRequest { signal: "".clone(), url: "".clone(), headers: Vec.new<Header>(), body: "".clone() }
+        let result = exporter.send(req, mock_policy())
+        assert !result.delivered
+        assert result.attempts == 0
+        assert result.error.contains("TLS")
+        assert tracer.pending() == 1
+    }
+}

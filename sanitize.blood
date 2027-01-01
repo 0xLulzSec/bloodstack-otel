@@ -1654,6 +1654,120 @@ pub fn attr_key_allowed(signal: u64, key: str, caller_entries: Vec<str>) -> bool
     allowlisted_attr_key(signal, key) || caller_allowlisted(caller_entries, key)
 }
 
+// ---------- array attribute encoding ----------
+
+pub fn max_attr_array_len() -> u64 { 128 }
+pub fn max_attr_array_bytes() -> u64 { 4096 }
+
+// Length-prefixed element encoding ("<len>:<value>;..."), the same
+// anti-forgery shape attrs_key uses: elements containing separators
+// can never be re-read as different elements. At most
+// max_attr_array_len elements are encoded; excess tail elements are
+// dropped here and again in attr_array_clean.
+pub fn attr_array_encode(values: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= values.len() || i >= max_attr_array_len() { break }
+        // Bound the encoding itself: an element past the scalar
+        // value cap can never export whole, so truncating here
+        // keeps a huge input vec from minting a huge encoding
+        // before sanitize_attr runs.
+        let elem = truncate_str(values[i], max_attr_value_len())
+        out.push("${elem.len()}:${elem};")
+        i = i + 1
+    }
+    out
+}
+
+// Strict decoder: None on any malformed encoding (bad length,
+// missing separator, over-cap element count/size, or a length that
+// would slice inside a multibyte character). Empty string is the
+// empty array.
+pub fn attr_array_decode(s: str) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    // 128 elements x 1 KiB cap + length prefixes, with headroom
+    // for hand-built encodings attr_array_clean will truncate.
+    if s.len() > 140000 { return .None }
+    let pos: u64 = 0
+    loop {
+        if pos >= s.len() { break }
+        if out.len() >= max_attr_array_len() { return .None }
+        let len: u64 = 0
+        let digits: u64 = 0
+        loop {
+            if pos >= s.len() { return .None }
+            let c = s.byte(pos)
+            if c == 58 { break }
+            if c < 48 || c > 57 { return .None }
+            len = len * 10 + (c - 48).to_u64()
+            if len > max_attr_array_bytes() { return .None }
+            digits = digits + 1
+            if digits > 5 { return .None }
+            pos = pos + 1
+        }
+        if digits == 0 { return .None }
+        // No leading zeros: one canonical spelling per encoding.
+        if digits > 1 && s.byte(pos - digits) == 48 { return .None }
+        let start = pos + 1
+        let end = start + len
+        if end >= s.len() { return .None }
+        if s.byte(end) != 59 { return .None }
+        if !s.is_char_boundary(start) || !s.is_char_boundary(end) {
+            return .None
+        }
+        out.push(s[start..end].clone())
+        pos = end + 1
+    }
+    .Some(out)
+}
+
+// Sanitise one array encoding for `kind` (4..7): string elements
+// pass the credential scan and length cap, int/bool elements must
+// be canonical, non-finite double elements are dropped. None when
+// the encoding or any int/bool element is malformed (the caller
+// redacts wholesale). The result never exceeds
+// max_attr_array_bytes; tail elements past the budget are dropped.
+fn attr_array_clean(kind: u64, s: str) -> Option<str> {
+    let elems = match attr_array_decode(s) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let kept = Vec.new<str>()
+    let used: u64 = 0
+    for e in elems {
+        let clean = ""
+        if kind == 4 {
+            clean = truncate_str(sanitize_text(e), max_attr_value_len())
+        } else if kind == 5 {
+            let v: Option<i64> = try std.num.parse_i64(e)
+            if v is .None { return .None }
+            if "${v ?? 0}" != e { return .None }
+            clean = e.clone()
+        } else if kind == 6 {
+            let v = match try std.num.parse_f64(e) {
+                .Ok(x) => x,
+                .Err(_) => return .None,
+            }
+            if v != v || v > 1.7976931348623157e308
+                || v < 0.0 - 1.7976931348623157e308 {
+                continue
+            }
+            clean = if v == 0.0 { "0" } else { "${v}" }
+        } else {
+            if e != "true" && e != "false" { return .None }
+            clean = e.clone()
+        }
+        let piece_len = clean.len() + 8
+        if used + piece_len > max_attr_array_bytes() && !kept.is_empty() {
+            break
+        }
+        used = used + piece_len
+        kept.push(clean)
+    }
+    .Some(attr_array_encode(kept))
+}
+
 pub fn sanitize_attr(a: Attr) -> Attr {
     if is_sensitive_key(a.key) {
         return Attr { key: a.key.clone(), kind: 0, s: redacted_value(), i: 0, f: 0.0, b: false }
@@ -1666,6 +1780,21 @@ pub fn sanitize_attr(a: Attr) -> Attr {
     }
     if a.kind == 3 {
         return Attr { key: a.key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: a.b }
+    }
+    if a.kind >= 4 && a.kind <= 7 {
+        // Malformed hand-built array encodings redact wholesale,
+        // never export raw element bytes.
+        let clean = match attr_array_clean(a.kind, a.s) {
+            .Some(v) => v,
+            .None => return Attr {
+                key: a.key.clone(), kind: 0, s: redacted_value(),
+                i: 0, f: 0.0, b: false,
+            },
+        }
+        return Attr {
+            key: a.key.clone(), kind: a.kind, s: clean,
+            i: 0, f: 0.0, b: false,
+        }
     }
     // kind 0 and any unknown kind (hand-built literal) are strings:
     // the value still passes the credential scan, never raw.

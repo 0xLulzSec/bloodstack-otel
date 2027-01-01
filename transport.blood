@@ -1,0 +1,807 @@
+namespace bloodstack_otel
+
+// Real OTLP/HTTP transport + batching + retry.
+//
+// Honest scope: this speaks plain HTTP/1.1 JSON to a LOOPBACK
+// collector only (localhost / 127.0.0.1 / [::1], e.g. a local
+// OpenTelemetry Collector on :4318 or a test mock). There is no TLS
+// implementation in this package, so an https:// base fails closed
+// at send time — it is never downgraded to plaintext, and the API
+// key is only ever sent to the exact validated endpoint the
+// exporter was configured with. For a remote https collector, keep
+// using OtlpExporter.*_request serialization with your own TLS
+// HTTP client (or a local collector that forwards upstream).
+//
+// Batching is explicit, not a background thread: BatchExporter
+// sends bounded batches on flush_* calls and answers should_flush
+// for a caller-owned timer/scheduler. Nothing here spawns tasks,
+// so delivery, ordering, and shutdown stay under caller control.
+// Failed batches are never acked/dropped silently: spans/logs stay
+// buffered, queued requests stay queued, delta state does not
+// advance, and every drop/failure is counted.
+
+pub struct RetryPolicy {
+    pub max_attempts: u64
+    pub initial_backoff_ms: u64
+    pub max_backoff_ms: u64
+    pub timeout_ms: u64
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 3,
+        initial_backoff_ms: 100,
+        max_backoff_ms: 2000,
+        timeout_ms: 5000,
+    }
+}
+
+// Fields are pub, so every use clamps: a mutated policy cannot
+// mint an unbounded retry loop or a zero/huge timeout.
+fn clamped_retry_policy(p: RetryPolicy) -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: if p.max_attempts < 1 { 1 }
+            else if p.max_attempts > 8 { 8 } else { p.max_attempts },
+        initial_backoff_ms: if p.initial_backoff_ms > 60000 { 60000 }
+            else { p.initial_backoff_ms },
+        max_backoff_ms: if p.max_backoff_ms > 60000 { 60000 }
+            else { p.max_backoff_ms },
+        timeout_ms: if p.timeout_ms < 100 { 100 }
+            else if p.timeout_ms > 60000 { 60000 } else { p.timeout_ms },
+    }
+}
+
+// Deterministic exponential backoff before attempt `attempt`
+// (1-based retry number): initial * 2^(attempt-1), capped at
+// max_backoff_ms. No jitter is claimed; callers wanting jitter
+// schedule flushes with their own randomisation.
+pub fn retry_backoff_ms(policy: RetryPolicy, attempt: u64) -> u64 {
+    let p = clamped_retry_policy(policy)
+    let backoff = p.initial_backoff_ms
+    let i: u64 = 1
+    loop {
+        if i >= attempt || i >= 16 { break }
+        backoff = backoff * 2
+        if backoff > p.max_backoff_ms { backoff = p.max_backoff_ms }
+        i = i + 1
+    }
+    if backoff > p.max_backoff_ms { p.max_backoff_ms } else { backoff }
+}
+
+// OTLP/HTTP retryable statuses per spec: 429, 502, 503, 504.
+// Everything else non-2xx (including 3xx redirects, which are
+// never followed) is a permanent failure for this request.
+pub fn otlp_status_retryable(status: u64) -> bool {
+    status == 429 || status == 502 || status == 503 || status == 504
+}
+
+pub fn otlp_status_delivered(status: u64) -> bool {
+    status >= 200 && status < 300
+}
+
+pub struct OtlpSendResult {
+    pub delivered: bool
+    pub status: u64
+    pub attempts: u64
+    pub retryable: bool
+    pub error: str
+}
+
+fn send_failed(status: u64, attempts: u64, retryable: bool, error: str) -> OtlpSendResult {
+    OtlpSendResult {
+        delivered: false, status: status, attempts: attempts,
+        retryable: retryable, error: error.clone(),
+    }
+}
+
+pub struct OtlpHttpResponse {
+    pub status: u64
+    // Retry-After in ms (0 = absent/unparseable), capped at 1h;
+    // the send loop refuses to retry sooner than the collector
+    // asked and gives up past its own hard cap instead.
+    pub retry_after_ms: u64
+    pub body_len: u64
+}
+
+// Strict response-head parser: HTTP/1.0|1.1 status line, header
+// block terminated by a blank line, no bare-LF smuggling of a
+// second response. None on anything malformed.
+pub fn otlp_parse_http_response(raw: str) -> Option<OtlpHttpResponse> {
+    if raw.len() > 65536 { return .None }
+    let head_end = (try raw.find("\r\n\r\n")).ok() ?? raw.len()
+    if head_end >= raw.len() { return .None }
+    let head = raw[0..head_end].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let status_line = lines[0]
+    if !status_line.starts_with("HTTP/1.1 ")
+        && !status_line.starts_with("HTTP/1.0 ") {
+        return .None
+    }
+    if status_line.len() < 12 { return .None }
+    let status: u64 = 0
+    let i: u64 = 9
+    loop {
+        if i >= 12 { break }
+        let c = status_line.byte(i)
+        if c < 48 || c > 57 { return .None }
+        status = status * 10 + (c - 48).to_u64()
+        i = i + 1
+    }
+    if status_line.len() > 12 && status_line.byte(12) != 32 {
+        return .None
+    }
+    if status < 100 || status > 599 { return .None }
+    let retry_after_ms: u64 = 0
+    let li: u64 = 1
+    loop {
+        if li >= lines.len() { break }
+        let line = lines[li]
+        if line.is_empty() { return .None }
+        let colon = (try line.find(":")).ok() ?? line.len()
+        if colon == 0 || colon >= line.len() { return .None }
+        let name = ascii_lower(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim()
+        if name == "retry-after" {
+            // Delta-seconds form only; an HTTP-date is ignored
+            // (treated as absent), never guessed.
+            let secs: u64 = 0
+            let ok = !value.is_empty() && value.len() <= 7
+            let j: u64 = 0
+            loop {
+                if j >= value.len() { break }
+                let c = value.byte(j)
+                if c < 48 || c > 57 { ok = false; break }
+                secs = secs * 10 + (c - 48).to_u64()
+                j = j + 1
+            }
+            if ok {
+                retry_after_ms = if secs > 3600 { 3600000 }
+                    else { secs * 1000 }
+            }
+        }
+        li = li + 1
+    }
+    .Some(OtlpHttpResponse {
+        status: status,
+        retry_after_ms: retry_after_ms,
+        body_len: raw.len() - (head_end + 4),
+    })
+}
+
+// A request is sendable only when it is exactly the request this
+// exporter would build for that signal: same endpoint (so a
+// hand-built request cannot redirect the API key or payload to
+// another host), bounded JSON-object body, loopback http target.
+fn otlp_request_sendable(e: OtlpExporter, req: OtlpRequest) -> bool {
+    if req.signal != "traces" && req.signal != "metrics"
+        && req.signal != "logs" {
+        return false
+    }
+    if req.url.is_empty() || req.url != e.endpoint(req.signal) {
+        return false
+    }
+    if req.body.len() < 2 || req.body.len() > max_export_payload_bytes() {
+        return false
+    }
+    if !req.body.starts_with("{") || !req.body.ends_with("}") {
+        return false
+    }
+    otlp_loopback_target(req.url) is .Some(_)
+}
+
+pub struct OtlpTarget {
+    pub host: str
+    pub port: u64
+    pub path: str
+}
+
+// Parse an http:// loopback URL into host/port/path. None for
+// https (no TLS here), non-loopback hosts, userinfo, or anything
+// the base validator would already have refused.
+pub fn otlp_loopback_target(url: str) -> Option<OtlpTarget> {
+    if !url.starts_with("http://") { return .None }
+    let rest = url[7..url.len()]
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    if slash >= rest.len() { return .None }
+    let authority = rest[0..slash]
+    let path = rest[slash..rest.len()].clone()
+    if authority.is_empty() || path.is_empty() { return .None }
+    if (try authority.find("@")).ok() is .Some(_) { return .None }
+    let host = authority.clone()
+    let port: u64 = 80
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok() ?? authority.len()
+        if close >= authority.len() { return .None }
+        host = authority[1..close].clone()
+        let tail = authority[close + 1..authority.len()]
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { return .None }
+            port = match parse_port_u64(tail[1..tail.len()]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+        }
+    } else {
+        let colon = (try authority.find(":")).ok() ?? authority.len()
+        if colon < authority.len() {
+            host = authority[0..colon].clone()
+            port = match parse_port_u64(authority[colon + 1..authority.len()]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+        }
+    }
+    let h = ascii_lower(host)
+    if h != "localhost" && h != "127.0.0.1" && h != "::1" {
+        return .None
+    }
+    .Some(OtlpTarget { host: h, port: port, path: path })
+}
+
+fn parse_port_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+        v = v * 10 + (c - 48).to_u64()
+        i = i + 1
+    }
+    if v < 1 || v > 65535 { return .None }
+    .Some(v)
+}
+
+// Invalid UTF-8 becomes "" so every caller fails closed (parse
+// failure / no response), never a lossy partial string.
+fn otlp_bytes_to_str(move bytes: Vec<u8>) -> str {
+    match try std.bytes.Bytes.from_vec(bytes).to_str() {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+fn otlp_dial(target: OtlpTarget, timeout_ms: u64) -> Option<std.os.Fd>
+    needs { std.sys.Net }
+{
+    let port16: u16 = target.port.to_u16()
+    let addrs = Vec.new<std.sys.SocketAddr>()
+    if target.host == "localhost" {
+        addrs.push(std.sys.SocketAddr.localhost(port16))
+        addrs.push(std.sys.SocketAddr.localhost_v6(port16))
+    } else {
+        match try std.sys.SocketAddr.parse_ip(target.host, port16) {
+            .Ok(addr) => addrs.push(addr),
+            .Err(_) => return .None,
+        }
+    }
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec {
+        sec: (timeout_ms / 1000).to_i64(),
+        nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
+    })
+    for addr in addrs {
+        match try std.sys.Net.connect(addr, timeout) {
+            .Ok(fd) => {
+                match try std.sys.Net.set_nonblocking(fd, true) {
+                    .Ok(_) => return .Some(move fd),
+                    .Err(_) => std.sys.Net.close_quiet(move fd),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+fn otlp_send_all(fd: std.os.Fd, bytes: Vec<u8>, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let data = std.bytes.Bytes.from_vec(bytes.clone())
+    let offset: u64 = 0
+    let progress_ns = std.sys.Clock.wall().ns
+    loop {
+        if offset >= data.len() { return true }
+        let sent: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, data, offset)?)
+        } catch { e => .Err(e) }
+        match sent {
+            .Ok(n) => {
+                if n == 0 { return false }
+                offset = offset + n
+                progress_ns = std.sys.Clock.wall().ns
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                if (std.sys.Clock.wall().ns - progress_ns) / 1000000
+                    >= timeout_ms.to_i64() {
+                    return false
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+// Read the response until EOF, a complete Content-Length body, or
+// the stall budget expires. Oversized responses fail closed.
+fn otlp_read_response(fd: std.os.Fd, timeout_ms: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let buffer = Vec.new<u8>()
+    let progress_ns = std.sys.Clock.wall().ns
+    loop {
+        if buffer.len() > 65536 { return .None }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut chunk)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                for b in chunk.into_vec() { buffer.push(b) }
+                progress_ns = std.sys.Clock.wall().ns
+                // Early-complete: head + full Content-Length body.
+                let text = otlp_bytes_to_str(buffer.clone())
+                if otlp_response_complete(text) { break }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return .None }
+                if (std.sys.Clock.wall().ns - progress_ns) / 1000000
+                    >= timeout_ms.to_i64() {
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    let out = otlp_bytes_to_str(buffer)
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+fn otlp_response_complete(raw: str) -> bool {
+    let head_end = (try raw.find("\r\n\r\n")).ok() ?? raw.len()
+    if head_end >= raw.len() { return false }
+    let head = ascii_lower(raw[0..head_end].clone())
+    let marker = "content-length:"
+    let at = (try head.find(marker)).ok() ?? head.len()
+    if at >= head.len() { return false }
+    let rest = head[at + marker.len()..head.len()].trim()
+    let digit_bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= rest.len() { break }
+        let c = rest.byte(i)
+        if c < 48 || c > 57 { break }
+        digit_bytes.push_byte(c)
+        i = i + 1
+    }
+    let digits = otlp_bytes_to_str(digit_bytes.into_vec())
+    let want = match parse_port_u64(digits) {
+        .Some(v) => v,
+        .None => {
+            // Content-Length 0 or huge: only 0 completes early.
+            if digits == "0" { 0 } else { return false }
+        }
+    }
+    raw.len() - (head_end + 4) >= want
+}
+
+fn otlp_http_request_bytes(e: OtlpExporter, req: OtlpRequest, target: OtlpTarget) -> Option<Vec<u8>> {
+    let headers = match e.headers() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let host_header = if target.host == "::1" {
+        "[::1]:${target.port}"
+    } else {
+        "${target.host}:${target.port}"
+    }
+    let out = "POST ${target.path} HTTP/1.1\r\nHost: ${host_header}\r\n"
+    for h in headers {
+        out.push("${h.name}: ${h.value}\r\n")
+    }
+    out.push("Content-Length: ${req.body.len()}\r\n")
+    out.push("Connection: close\r\n\r\n")
+    out.push(req.body)
+    .Some(std.bytes.of_str(out))
+}
+
+// Send one request to the loopback collector with bounded retry.
+// Delivered only on a 2xx response; 429/502/503/504 and transport
+// failures retry with exponential backoff (honouring Retry-After
+// up to a 60s hard cap, past which it gives up instead of
+// retrying early). https and non-loopback targets fail closed
+// with zero attempts — never plaintext, never redirected.
+pub fn OtlpExporter.send(e: OtlpExporter, req: OtlpRequest, policy: RetryPolicy) -> OtlpSendResult
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let p = clamped_retry_policy(policy)
+    if req.url.starts_with("https://") {
+        return send_failed(0, 0, false,
+            "https collector requires TLS transport, which this package does not perform; refusing plaintext downgrade")
+    }
+    if !otlp_request_sendable(e, req) {
+        return send_failed(0, 0, false,
+            "request does not match this exporter's validated loopback endpoint")
+    }
+    let target = match otlp_loopback_target(req.url) {
+        .Some(v) => v,
+        .None => return send_failed(0, 0, false, "invalid loopback target"),
+    }
+    let bytes = match otlp_http_request_bytes(e, req, target) {
+        .Some(v) => v,
+        .None => return send_failed(0, 0, false, "exporter config no longer validates"),
+    }
+    let attempt: u64 = 0
+    let last = send_failed(0, 0, true, "not attempted")
+    loop {
+        if attempt >= p.max_attempts { break }
+        attempt = attempt + 1
+        let retry_after_ms: u64 = 0
+        match otlp_dial(target, p.timeout_ms) {
+            .None => {
+                last = send_failed(0, attempt, true, "cannot connect to loopback collector")
+            }
+            .Some(conn) => {
+            let sent_ok = otlp_send_all(conn, bytes, p.timeout_ms)
+            if !sent_ok {
+                std.sys.Net.close_quiet(move conn)
+                last = send_failed(0, attempt, true, "failed sending request to collector")
+            } else {
+                let raw = otlp_read_response(conn, p.timeout_ms)
+                std.sys.Net.close_quiet(move conn)
+                if raw is .None {
+                    last = send_failed(0, attempt, true, "no complete response from collector")
+                } else {
+                    let parsed = otlp_parse_http_response(raw ?? "")
+                    if parsed is .None {
+                        last = send_failed(0, attempt, false, "malformed response from collector")
+                    } else {
+                        let resp = parsed ?? OtlpHttpResponse {
+                            status: 0, retry_after_ms: 0, body_len: 0,
+                        }
+                        retry_after_ms = resp.retry_after_ms
+                        if otlp_status_delivered(resp.status) {
+                            return OtlpSendResult {
+                                delivered: true, status: resp.status,
+                                attempts: attempt, retryable: false,
+                                error: "",
+                            }
+                        }
+                        last = send_failed(resp.status, attempt,
+                            otlp_status_retryable(resp.status),
+                            "collector returned HTTP ${resp.status}")
+                    }
+                }
+            }
+            }
+        }
+        if !last.retryable || attempt >= p.max_attempts { break }
+        if retry_after_ms > 60000 {
+            last.error = "collector Retry-After exceeds 60s cap; not retrying early"
+            break
+        }
+        let backoff = retry_backoff_ms(p, attempt)
+        let sleep_ms = if retry_after_ms > backoff {
+            retry_after_ms
+        } else { backoff }
+        if sleep_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+    }
+    last
+}
+
+// ---------- batching ----------
+
+pub struct OtlpBatchRequest {
+    pub request: OtlpRequest
+    // Prefix items this request covers (emitted + invalid-skipped):
+    // ack exactly this many after a successful send.
+    pub items: u64
+    pub emitted: u64
+}
+
+// Traces request covering at most max_spans finished spans.
+pub fn OtlpExporter.traces_batch_request(e: OtlpExporter, mut t: Tracer, max_spans: u64) -> Option<OtlpBatchRequest> {
+    let cap = if max_spans < 1 { 1 }
+        else if max_spans > max_finished_spans() {
+            max_finished_spans()
+        } else { max_spans }
+    let pending = t.peek()
+    let n = if pending.len() > cap { cap } else { pending.len() }
+    let payload = otlp_traces_json_counted(
+        t.resource, t.scope, pending.slice(0, n))
+    let req = match otlp_request(e, "traces", payload.body) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(OtlpBatchRequest {
+        request: req, items: payload.examined, emitted: payload.emitted,
+    })
+}
+
+pub fn OtlpExporter.logs_batch_request(e: OtlpExporter, mut l: Logger, max_records: u64) -> Option<OtlpBatchRequest> {
+    let cap = if max_records < 1 { 1 }
+        else if max_records > max_log_records() {
+            max_log_records()
+        } else { max_records }
+    let pending = l.peek()
+    let n = if pending.len() > cap { cap } else { pending.len() }
+    let payload = otlp_logs_json_counted(
+        l.resource, l.scope, pending.slice(0, n))
+    let req = match otlp_request(e, "logs", payload.body) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(OtlpBatchRequest {
+        request: req, items: payload.examined, emitted: payload.emitted,
+    })
+}
+
+pub struct OtlpFlushResult {
+    pub requests_attempted: u64
+    pub requests_delivered: u64
+    pub items_delivered: u64
+    pub items_remaining: u64
+    pub failed: bool
+    pub last_status: u64
+    pub error: str
+}
+
+pub struct BatchExporter {
+    pub exporter: OtlpExporter
+    pub policy: RetryPolicy
+    pub queue: Vec<OtlpRequest>
+    pub max_queue: u64
+    pub max_batch: u64
+    pub flush_interval_ms: u64
+    pub last_flush_ms: u64
+    pub enqueued: u64
+    pub dropped_queue_full: u64
+    pub rejected_invalid: u64
+    pub sent_requests: u64
+    pub failed_requests: u64
+}
+
+// None when the exporter config does not validate or bounds are
+// zero/absurd; bounds are also clamped at every use.
+pub fn BatchExporter.new(exporter: OtlpExporter, policy: RetryPolicy, max_queue: u64, max_batch: u64, flush_interval_ms: u64) -> Option<BatchExporter> {
+    if exporter.headers() is .None { return .None }
+    if max_queue < 1 || max_queue > 4096 { return .None }
+    if max_batch < 1 || max_batch > 512 { return .None }
+    if flush_interval_ms > 3600000 { return .None }
+    .Some(BatchExporter {
+        exporter: exporter.clone(),
+        policy: clamped_retry_policy(policy),
+        queue: Vec.new<OtlpRequest>(),
+        max_queue: max_queue,
+        max_batch: max_batch,
+        flush_interval_ms: flush_interval_ms,
+        last_flush_ms: 0,
+        enqueued: 0,
+        dropped_queue_full: 0,
+        rejected_invalid: 0,
+        sent_requests: 0,
+        failed_requests: 0,
+    })
+}
+
+fn batch_max_queue(b: BatchExporter) -> u64 {
+    if b.max_queue < 1 { 1 }
+    else if b.max_queue > 4096 { 4096 } else { b.max_queue }
+}
+
+fn batch_max_batch(b: BatchExporter) -> u64 {
+    if b.max_batch < 1 { 1 }
+    else if b.max_batch > 512 { 512 } else { b.max_batch }
+}
+
+// Queue one pre-built request. False (counted) when the request
+// is not sendable by this exporter or the bounded queue is full —
+// queued requests are never silently evicted.
+pub fn BatchExporter.enqueue(mut b: BatchExporter, req: OtlpRequest) -> bool {
+    if !otlp_request_sendable(b.exporter, req) {
+        b.rejected_invalid = b.rejected_invalid + 1
+        return false
+    }
+    if b.queue.len() >= batch_max_queue(b) {
+        b.dropped_queue_full = b.dropped_queue_full + 1
+        return false
+    }
+    b.queue.push(req.clone())
+    b.enqueued = b.enqueued + 1
+    true
+}
+
+pub fn BatchExporter.pending(b: BatchExporter) -> u64 { b.queue.len() }
+
+// Caller-timer helper: flush when a full batch is waiting or the
+// interval elapsed since the last flush. A backwards clock never
+// triggers an interval flush.
+pub fn BatchExporter.should_flush(b: BatchExporter, pending_items: u64, now_ms: u64) -> bool {
+    if pending_items >= batch_max_batch(b) { return true }
+    if pending_items == 0 { return false }
+    if b.flush_interval_ms == 0 { return true }
+    now_ms >= b.last_flush_ms
+        && now_ms - b.last_flush_ms >= b.flush_interval_ms
+}
+
+fn flush_result(attempted: u64, delivered: u64, items: u64, remaining: u64, failed: bool, status: u64, error: str) -> OtlpFlushResult {
+    OtlpFlushResult {
+        requests_attempted: attempted,
+        requests_delivered: delivered,
+        items_delivered: items,
+        items_remaining: remaining,
+        failed: failed,
+        last_status: status,
+        error: error.clone(),
+    }
+}
+
+// Send queued requests FIFO, at most max_batch per flush. Stops
+// at the first failure with that request (and everything behind
+// it) still queued, preserving order for the next flush.
+pub fn BatchExporter.flush_queue(mut b: BatchExporter, now_ms: u64) -> OtlpFlushResult
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if now_ms >= b.last_flush_ms { b.last_flush_ms = now_ms }
+    let attempted: u64 = 0
+    let delivered: u64 = 0
+    loop {
+        if b.queue.is_empty() || attempted >= batch_max_batch(b) {
+            break
+        }
+        attempted = attempted + 1
+        let result = b.exporter.send(b.queue[0], b.policy)
+        if result.delivered {
+            b.queue = b.queue.slice(1, b.queue.len())
+            delivered = delivered + 1
+            b.sent_requests = b.sent_requests + 1
+        } else {
+            b.failed_requests = b.failed_requests + 1
+            return flush_result(attempted, delivered, delivered,
+                b.queue.len(), true, result.status, result.error)
+        }
+    }
+    flush_result(attempted, delivered, delivered, b.queue.len(),
+        false, 0, "")
+}
+
+// Flush finished spans in batches of max_batch, acking each batch
+// only after its 2xx. Stops at the first failure; unacked spans
+// stay in the tracer. At most 1024 requests per flush.
+pub fn BatchExporter.flush_traces(mut b: BatchExporter, mut t: Tracer, now_ms: u64) -> OtlpFlushResult
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if now_ms >= b.last_flush_ms { b.last_flush_ms = now_ms }
+    let attempted: u64 = 0
+    let delivered: u64 = 0
+    let items: u64 = 0
+    loop {
+        if t.pending() == 0 || attempted >= 1024 { break }
+        let batch = match b.exporter.traces_batch_request(
+            mut t, batch_max_batch(b)) {
+            .Some(v) => v,
+            .None => {
+                b.failed_requests = b.failed_requests + 1
+                return flush_result(attempted, delivered, items,
+                    t.pending(), true, 0,
+                    "exporter config no longer validates")
+            }
+        }
+        if batch.items == 0 {
+            b.failed_requests = b.failed_requests + 1
+            return flush_result(attempted, delivered, items,
+                t.pending(), true, 0,
+                "head span does not fit one payload; not acking")
+        }
+        attempted = attempted + 1
+        let result = b.exporter.send(batch.request, b.policy)
+        if !result.delivered {
+            b.failed_requests = b.failed_requests + 1
+            return flush_result(attempted, delivered, items,
+                t.pending(), true, result.status, result.error)
+        }
+        let acked = t.ack(batch.items)
+        items = items + acked
+        delivered = delivered + 1
+        b.sent_requests = b.sent_requests + 1
+    }
+    flush_result(attempted, delivered, items, t.pending(),
+        false, 0, "")
+}
+
+pub fn BatchExporter.flush_logs(mut b: BatchExporter, mut l: Logger, now_ms: u64) -> OtlpFlushResult
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if now_ms >= b.last_flush_ms { b.last_flush_ms = now_ms }
+    let attempted: u64 = 0
+    let delivered: u64 = 0
+    let items: u64 = 0
+    loop {
+        if l.pending() == 0 || attempted >= 1024 { break }
+        let batch = match b.exporter.logs_batch_request(
+            mut l, batch_max_batch(b)) {
+            .Some(v) => v,
+            .None => {
+                b.failed_requests = b.failed_requests + 1
+                return flush_result(attempted, delivered, items,
+                    l.pending(), true, 0,
+                    "exporter config no longer validates")
+            }
+        }
+        if batch.items == 0 {
+            b.failed_requests = b.failed_requests + 1
+            return flush_result(attempted, delivered, items,
+                l.pending(), true, 0,
+                "head record does not fit one payload; not acking")
+        }
+        attempted = attempted + 1
+        let result = b.exporter.send(batch.request, b.policy)
+        if !result.delivered {
+            b.failed_requests = b.failed_requests + 1
+            return flush_result(attempted, delivered, items,
+                l.pending(), true, result.status, result.error)
+        }
+        let acked = l.ack(batch.items)
+        items = items + acked
+        delivered = delivered + 1
+        b.sent_requests = b.sent_requests + 1
+    }
+    flush_result(attempted, delivered, items, l.pending(),
+        false, 0, "")
+}
+
+// Cumulative metrics snapshot, one request.
+pub fn BatchExporter.flush_metrics(mut b: BatchExporter, m: Meter, now_ms: u64) -> OtlpFlushResult
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if now_ms >= b.last_flush_ms { b.last_flush_ms = now_ms }
+    let req = match b.exporter.metrics_request(m) {
+        .Some(v) => v,
+        .None => {
+            b.failed_requests = b.failed_requests + 1
+            return flush_result(0, 0, 0, 0, true, 0,
+                "exporter config no longer validates")
+        }
+    }
+    let result = b.exporter.send(req, b.policy)
+    if result.delivered {
+        b.sent_requests = b.sent_requests + 1
+        return flush_result(1, 1, 1, 0, false, result.status, "")
+    }
+    b.failed_requests = b.failed_requests + 1
+    flush_result(1, 0, 0, 0, true, result.status, result.error)
+}
+
+// Delta metrics: commit the baseline only after a 2xx, so a
+// failed flush re-reports the whole interval next time.
+pub fn BatchExporter.flush_metrics_delta(mut b: BatchExporter, mut state: DeltaState, m: Meter, now_ns: u64, now_ms: u64) -> OtlpFlushResult
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if now_ms >= b.last_flush_ms { b.last_flush_ms = now_ms }
+    let req = match b.exporter.metrics_delta_request(state, m, now_ns) {
+        .Some(v) => v,
+        .None => {
+            b.failed_requests = b.failed_requests + 1
+            return flush_result(0, 0, 0, 0, true, 0,
+                "delta request refused (invalid exporter or backwards clock)")
+        }
+    }
+    let result = b.exporter.send(req, b.policy)
+    if !result.delivered {
+        b.failed_requests = b.failed_requests + 1
+        return flush_result(1, 0, 0, 0, true, result.status, result.error)
+    }
+    if !state.commit(m, now_ns) {
+        b.failed_requests = b.failed_requests + 1
+        return flush_result(1, 1, 0, 0, true, result.status,
+            "delivered but delta baseline refused to advance")
+    }
+    b.sent_requests = b.sent_requests + 1
+    flush_result(1, 1, 1, 0, false, result.status, "")
+}

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Real OTLP transport + batching/retry (`transport.blood`):
+  `OtlpExporter.send` POSTs OTLP/JSON over HTTP/1.1 to a loopback
+  collector only (https fails closed with zero attempts — no TLS
+  implementation, never a plaintext downgrade; hand-built requests
+  not matching the exporter's exact endpoint are refused).
+  `RetryPolicy` bounded exponential backoff (clamped at use),
+  retryable 429/502/503/504 + transport failures, `Retry-After`
+  honoured to a 60s cap, redirects never followed.
+  `BatchExporter` flushes traces/logs in bounded batches acking
+  exactly the covered prefix, queues pre-built requests FIFO in a
+  bounded queue, and stops at the first failure with everything
+  unacked preserved; scheduling stays caller-owned
+  (`should_flush`), no background thread. Proven against a
+  scripted local mock collector in tests.
+- Array-valued attributes: `attr_str_array` / `attr_int_array` /
+  `attr_float_array` / `attr_bool_array` (+ `Span.set_*_array`,
+  typed getters), exported as OTLP `arrayValue`, capped at 128
+  elements / 4 KiB, sanitised element-wise; malformed hand-built
+  encodings and sensitive/non-allowlisted keys redact wholesale.
+- Delta temporality: `DeltaState` peek/commit with
+  `otlp_metrics_delta_json` / `metrics_delta_request` /
+  `BatchExporter.flush_metrics_delta` (temporality 1, unchanged
+  points omitted, resets at full value + counted, histogram
+  min/max omitted, backwards clock fails closed). Cumulative
+  export unchanged.
 - `OtlpExporter` / `OtlpRequest`: minimal honest exporter that
   serializes one ready-to-send OTLP/HTTP JSON request per signal
   (url + headers + body, peek semantics, no draining) from the
@@ -10,6 +35,14 @@
   a hand-built/mutated exporter cannot smuggle an http-to-remote
   or (with `new_public`) metadata/private base. No transport is
   performed or claimed: the caller POSTs and acks after success.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.0] - 2026-12-31
 
 - Differential-review hardening round 5 (logging/injection):
   reserved `log_json` keys now strip every non-alphanumeric

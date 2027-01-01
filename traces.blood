@@ -13,7 +13,12 @@ namespace bloodstack_otel
 
 // ---------- attributes ----------
 
-// kind: 0 string, 1 int, 2 double, 3 bool
+// kind: 0 string, 1 int, 2 double, 3 bool,
+// 4 string array, 5 int array, 6 double array, 7 bool array.
+// Array elements live in `s` as a length-prefixed encoding
+// ("<len>:<value>;...") produced by attr_array_encode and strictly
+// re-validated by sanitize_attr, so a hand-built array literal
+// cannot smuggle unsanitised elements past ingest/export.
 pub struct Attr {
     pub key: str
     pub kind: u64
@@ -40,6 +45,100 @@ pub fn attr_float(key: str, value: f64) -> Attr {
 }
 pub fn attr_bool(key: str, value: bool) -> Attr {
     sanitize_attr(Attr { key: key.clone(), kind: 3, s: "", i: 0, f: 0.0, b: value })
+}
+
+// Array-valued attributes (OTLP arrayValue). Elements are capped
+// (max_attr_array_len / max_attr_array_bytes, tail dropped) and
+// sanitised element-wise exactly like scalar values: sensitive or
+// non-allowlisted keys redact wholesale, string elements pass the
+// credential scan, non-finite double elements are dropped.
+pub fn attr_str_array(key: str, values: Vec<str>) -> Attr {
+    sanitize_attr(Attr {
+        key: key.clone(), kind: 4, s: attr_array_encode(values),
+        i: 0, f: 0.0, b: false,
+    })
+}
+pub fn attr_int_array(key: str, values: Vec<i64>) -> Attr {
+    let elems = Vec.new<str>()
+    for v in values { elems.push("${v}") }
+    sanitize_attr(Attr {
+        key: key.clone(), kind: 5, s: attr_array_encode(elems),
+        i: 0, f: 0.0, b: false,
+    })
+}
+pub fn attr_float_array(key: str, values: Vec<f64>) -> Attr {
+    let elems = Vec.new<str>()
+    for v in values { elems.push("${v}") }
+    sanitize_attr(Attr {
+        key: key.clone(), kind: 6, s: attr_array_encode(elems),
+        i: 0, f: 0.0, b: false,
+    })
+}
+pub fn attr_bool_array(key: str, values: Vec<bool>) -> Attr {
+    let elems = Vec.new<str>()
+    for v in values { elems.push("${v}") }
+    sanitize_attr(Attr {
+        key: key.clone(), kind: 7, s: attr_array_encode(elems),
+        i: 0, f: 0.0, b: false,
+    })
+}
+
+pub fn attr_is_array(a: Attr) -> bool { a.kind >= 4 && a.kind <= 7 }
+
+// Element count of a (sanitised) array attribute, None for scalars
+// and for malformed hand-built array encodings.
+pub fn attr_array_len(a: Attr) -> Option<u64> {
+    let clean = sanitize_attr(a)
+    if !attr_is_array(clean) { return .None }
+    let elems = attr_array_decode(clean.s) ?? Vec.new<str>()
+    .Some(elems.len())
+}
+
+// Typed element accessors. Each re-sanitises first, so values read
+// back are the values that would export; None when the attribute is
+// not an array of that element type (including redacted arrays).
+pub fn Attr.str_array_values(a: Attr) -> Option<Vec<str>> {
+    let clean = sanitize_attr(a)
+    if clean.kind != 4 { return .None }
+    attr_array_decode(clean.s)
+}
+pub fn Attr.int_array_values(a: Attr) -> Option<Vec<i64>> {
+    let clean = sanitize_attr(a)
+    if clean.kind != 5 { return .None }
+    let elems = attr_array_decode(clean.s) ?? Vec.new<str>()
+    let out = Vec.new<i64>()
+    for e in elems {
+        let v: Option<i64> = try std.num.parse_i64(e)
+        if v is .None { return .None }
+        out.push(v ?? 0)
+    }
+    .Some(out)
+}
+pub fn Attr.float_array_values(a: Attr) -> Option<Vec<f64>> {
+    let clean = sanitize_attr(a)
+    if clean.kind != 6 { return .None }
+    let elems = attr_array_decode(clean.s) ?? Vec.new<str>()
+    let out = Vec.new<f64>()
+    for e in elems {
+        let v = match try std.num.parse_f64(e) {
+            .Ok(x) => x,
+            .Err(_) => return .None,
+        }
+        out.push(v)
+    }
+    .Some(out)
+}
+pub fn Attr.bool_array_values(a: Attr) -> Option<Vec<bool>> {
+    let clean = sanitize_attr(a)
+    if clean.kind != 7 { return .None }
+    let elems = attr_array_decode(clean.s) ?? Vec.new<str>()
+    let out = Vec.new<bool>()
+    for e in elems {
+        if e == "true" { out.push(true) }
+        else if e == "false" { out.push(false) }
+        else { return .None }
+    }
+    .Some(out)
 }
 
 // Canonical identity of an attribute set, used to key metric points.
@@ -70,8 +169,13 @@ pub fn attrs_key(input: Vec<Attr>) -> str {
             else if a.kind == 2 { if a.f == 0.0 { "0" } else { "${a.f}" } }
             else if a.kind == 3 { "${a.b}" }
             else { a.s.clone() }
+        // Array kinds get distinct tags: an array encoding can never
+        // collide with a scalar string holding the same bytes.
         let tag = if a.kind == 1 { "i" } else if a.kind == 2 { "f" }
-            else if a.kind == 3 { "b" } else { "s" }
+            else if a.kind == 3 { "b" }
+            else if a.kind == 4 { "as" } else if a.kind == 5 { "ai" }
+            else if a.kind == 6 { "af" } else if a.kind == 7 { "ab" }
+            else { "s" }
         // Canonical lowercase key (OTEL-02): dedup is case-insensitive,
         // so identity must be too — "http.route" and "HTTP.ROUTE"
         // with the same value are ONE series, not two.
@@ -185,6 +289,37 @@ fn attr_json_clean(a: Attr) -> str {
     }
     if a.kind == 3 {
         return "{\"key\":${json_str(a.key)},\"value\":{\"boolValue\":${a.b}}}"
+    }
+    if attr_is_array(a) {
+        // Already sanitised by the caller; a malformed encoding here
+        // still fails closed to a redacted scalar, never raw bytes.
+        let elems = attr_array_decode(a.s) ?? Vec.new<str>()
+        if attr_array_decode(a.s) is .None {
+            return "{\"key\":${json_str(a.key)},\"value\":{\"stringValue\":${json_str(redacted_value())}}}"
+        }
+        let vals = "["
+        let i: u64 = 0
+        loop {
+            if i >= elems.len() { break }
+            if i > 0 { vals.push(",") }
+            if a.kind == 5 {
+                vals.push("{\"intValue\":${json_str(elems[i])}}")
+            } else if a.kind == 6 {
+                let v = match try std.num.parse_f64(elems[i]) {
+                    .Ok(x) => x,
+                    .Err(_) => 0.0,
+                }
+                vals.push("{\"doubleValue\":${json_f64(v)}}")
+            } else if a.kind == 7 {
+                let bv = elems[i] == "true"
+                vals.push("{\"boolValue\":${bv}}")
+            } else {
+                vals.push("{\"stringValue\":${json_str(elems[i])}}")
+            }
+            i = i + 1
+        }
+        vals.push("]")
+        return "{\"key\":${json_str(a.key)},\"value\":{\"arrayValue\":{\"values\":${vals}}}}"
     }
     "{\"key\":${json_str(a.key)},\"value\":{\"stringValue\":${json_str(a.s)}}}"
 }
@@ -681,6 +816,10 @@ pub fn Span.set_str(mut s: Span, key: str, value: str) { s.set_attr(attr_str(key
 pub fn Span.set_int(mut s: Span, key: str, value: i64) { s.set_attr(attr_int(key, value)) }
 pub fn Span.set_float(mut s: Span, key: str, value: f64) { s.set_attr(attr_float(key, value)) }
 pub fn Span.set_bool(mut s: Span, key: str, value: bool) { s.set_attr(attr_bool(key, value)) }
+pub fn Span.set_str_array(mut s: Span, key: str, value: Vec<str>) { s.set_attr(attr_str_array(key, value)) }
+pub fn Span.set_int_array(mut s: Span, key: str, value: Vec<i64>) { s.set_attr(attr_int_array(key, value)) }
+pub fn Span.set_float_array(mut s: Span, key: str, value: Vec<f64>) { s.set_attr(attr_float_array(key, value)) }
+pub fn Span.set_bool_array(mut s: Span, key: str, value: Vec<bool>) { s.set_attr(attr_bool_array(key, value)) }
 
 pub fn Span.add_event(mut s: Span, name: str, time_ns: u64, attrs: Vec<Attr>) {
     if !s.recording || s.ended { return }
