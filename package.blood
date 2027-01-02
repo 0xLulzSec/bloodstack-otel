@@ -1,7 +1,7 @@
 /// OpenTelemetry-style observability in pure Blood: traces/spans, metrics counters/histograms, structured logs, OTLP JSON export, W3C context propagation.
 Package {
     name: "bloodstack_otel"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     test_caps: [.Random]
     deps: []
